@@ -55,3 +55,15 @@ at block 26,645,593 (Dec 16 2026).
 | WBTC>tBTC>cbBTC>LBTC>WBTC | 0.01 | 0.00999526 | -0.00000474 | revert |
 
 Gas is not included. It only makes every result worse. Run it with `RPC_URL=... python3 src/sim/run_btc_loop_sim.py`.
+
+## Carbon DeFi WBTC/USDC check (Dec 16 2026, block 26,646,053)
+
+`src/sim/CarbonWbtcUsdcLens.sol` (deploy-less `eth_call`) reads every WBTC/USDC strategy on CarbonController
+`0xC537e898CD774e2dCBa3B14Ea6f34C93d5eA45e1` and asks Carbon how much USDC it pays for WBTC.
+
+- 46 strategies. Total USDC held on the buy-WBTC side: about $7.50 (largest single order $5, priced far below market).
+- `calculateTradeTargetAmount`: 0.001 WBTC (about $44) returns about $0.001 USDC.
+- The $45.92K shown on DEX-screener sites is Carbon's ask (the price it sells WBTC at), not a bid.
+
+Result: the loop "flash-borrow USDC/USDT → buy WBTC on Uniswap V3 0x5653…a83b2 → sell WBTC to Carbon → repay"
+cannot fill at $1K, $10K, $50K, $100K or $150K. It is not profitable, so no executor contract was written for it.
