@@ -21,8 +21,13 @@ contract BtcLoopFlashArbForkTest is Test {
     function setUp() public {
         if (block.chainid != 1) {
             // No --fork-url given: fork mainnet from RPC_URL, or the public node if RPC_URL is unset.
-            vm.createSelectFork(vm.envOr("RPC_URL", string("https://ethereum-rpc.publicnode.com")));
+            string memory url = vm.envOr("RPC_URL", string("https://ethereum-rpc.publicnode.com"));
+            uint256 pin = vm.envOr("FORK_BLOCK", uint256(0)); // 0 = latest block (default)
+            if (pin == 0) vm.createSelectFork(url);
+            else vm.createSelectFork(url, pin);
         }
+        emit log_named_uint("fork block", block.number);
+        emit log_named_uint("block time (unix; run: date -d @<this>)", block.timestamp);
         arb = new BtcLoopFlashArb();
     }
 

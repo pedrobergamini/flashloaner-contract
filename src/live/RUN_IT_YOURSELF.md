@@ -35,7 +35,8 @@ echo $ME                                                # your wallet address
 forge test --match-contract CarbonFlashArbForkTest -vv
 forge test --match-contract BtcLoopFlashArbForkTest -vv
 ```
-Each size prints `borrowed` and `returned`. If `returned` is below `borrowed`, that size loses: do not run it.
+The log starts with `fork block` and its time: it always forks the LATEST block unless you set
+`FORK_BLOCK=<number>` to pin one. Each size prints `borrowed` and `returned`. If `returned` is below `borrowed`, that size loses: do not run it.
 A line starting `PROFIT` means that size made money at the current block.
 
 ## 5. Deploy (costs gas, only once, only if step 4 shows PROFIT)
