@@ -4,7 +4,7 @@
 Nothing here signs, swaps or submits an order. It only reads.
 
   UNISWAP_API_KEY  your Trading API key (env only, never commit it)
-  RPC_URL          Ethereum RPC for the on-chain pool quotes (optional; skipped if unset)
+  RPC_URL          Ethereum RPC for the on-chain pool quotes (default: https://ethereum-rpc.publicnode.com)
 
 Examples:
   python3 scripts/uniswap_api_quote.py ETH WBTC 1
@@ -17,6 +17,7 @@ Token args take a symbol from TOKENS below or a raw 0x address.
 import argparse
 import json
 import os
+RPC_URL = os.environ.get("RPC_URL") or "https://ethereum-rpc.publicnode.com"
 import sys
 import urllib.request
 
@@ -59,7 +60,7 @@ def w(x):
 
 
 def rpc(method, params):
-    url = os.environ["RPC_URL"]
+    url = RPC_URL
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as r:
@@ -78,7 +79,7 @@ def resolve(tok, chain, dec_override):
         addr, dec = TOKENS[tok.upper()]
     elif tok.startswith("0x") and len(tok) == 42:
         addr, dec = tok, None
-        if os.environ.get("RPC_URL") and chain == 1:
+        if RPC_URL and chain == 1:
             r = call(addr, "0x313ce567")  # decimals()
             dec = int(r, 16) if r else None
     else:
@@ -187,7 +188,7 @@ def main():
     tin, din = resolve(a.token_in, a.chain, a.decimals_in)
     tout, dout = resolve(a.token_out, a.chain, a.decimals_out)
     amt = int(round(a.amount * 10 ** din))
-    have_rpc = bool(os.environ.get("RPC_URL")) and a.chain == 1
+    have_rpc = bool(RPC_URL) and a.chain == 1
 
     px_in, src = usd_price(tin, din, a.chain, a.swapper)
     px_out, _ = usd_price(tout, dout, a.chain, a.swapper)

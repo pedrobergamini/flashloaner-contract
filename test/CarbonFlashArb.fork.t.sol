@@ -4,7 +4,7 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {CarbonFlashArb} from "../src/live/CarbonFlashArb.sol";
 
-/// Mainnet-fork test. Run: forge test --match-contract CarbonFlashArbForkTest --fork-url $RPC_URL -vv
+/// Mainnet-fork test. Run: forge test --match-contract CarbonFlashArbForkTest -vv
 /// Prints, for each size, how many USDT came back. "PROFIT" lines only appear if the loop makes money.
 contract CarbonFlashArbForkTest is Test {
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
@@ -15,7 +15,10 @@ contract CarbonFlashArbForkTest is Test {
     CarbonFlashArb arb;
 
     function setUp() public {
-        if (block.chainid != 1) vm.skip(true); // needs --fork-url (Ethereum mainnet)
+        if (block.chainid != 1) {
+            // No --fork-url given: fork mainnet from RPC_URL, or the public node if RPC_URL is unset.
+            vm.createSelectFork(vm.envOr("RPC_URL", string("https://ethereum-rpc.publicnode.com")));
+        }
         arb = new CarbonFlashArb();
     }
 

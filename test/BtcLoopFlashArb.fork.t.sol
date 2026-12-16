@@ -4,7 +4,7 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {BtcLoopFlashArb} from "../src/live/BtcLoopFlashArb.sol";
 
-/// Mainnet-fork test. Run: forge test --match-contract BtcLoopFlashArbForkTest --fork-url $RPC_URL -vv
+/// Mainnet-fork test. Run: forge test --match-contract BtcLoopFlashArbForkTest -vv
 /// Expects every size to revert with Shortfall at current prices (no profit after fees and impact).
 contract BtcLoopFlashArbForkTest is Test {
     address constant W = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
@@ -19,7 +19,10 @@ contract BtcLoopFlashArbForkTest is Test {
     BtcLoopFlashArb arb;
 
     function setUp() public {
-        if (block.chainid != 1) vm.skip(true); // needs --fork-url (Ethereum mainnet)
+        if (block.chainid != 1) {
+            // No --fork-url given: fork mainnet from RPC_URL, or the public node if RPC_URL is unset.
+            vm.createSelectFork(vm.envOr("RPC_URL", string("https://ethereum-rpc.publicnode.com")));
+        }
         arb = new BtcLoopFlashArb();
     }
 

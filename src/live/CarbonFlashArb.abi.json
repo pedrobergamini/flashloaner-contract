@@ -1,0 +1,186 @@
+[
+ {
+  "inputs": [],
+  "stateMutability": "nonpayable",
+  "type": "constructor"
+ },
+ {
+  "inputs": [],
+  "name": "BadParams",
+  "type": "error"
+ },
+ {
+  "inputs": [],
+  "name": "NotOwner",
+  "type": "error"
+ },
+ {
+  "inputs": [
+   {
+    "internalType": "uint256",
+    "name": "borrowed",
+    "type": "uint256"
+   },
+   {
+    "internalType": "uint256",
+    "name": "returned",
+    "type": "uint256"
+   },
+   {
+    "internalType": "uint256",
+    "name": "minProfit",
+    "type": "uint256"
+   }
+  ],
+  "name": "Shortfall",
+  "type": "error"
+ },
+ {
+  "inputs": [],
+  "name": "CARBON",
+  "outputs": [
+   {
+    "internalType": "address",
+    "name": "",
+    "type": "address"
+   }
+  ],
+  "stateMutability": "view",
+  "type": "function"
+ },
+ {
+  "inputs": [],
+  "name": "MORPHO",
+  "outputs": [
+   {
+    "internalType": "address",
+    "name": "",
+    "type": "address"
+   }
+  ],
+  "stateMutability": "view",
+  "type": "function"
+ },
+ {
+  "inputs": [],
+  "name": "WBTC",
+  "outputs": [
+   {
+    "internalType": "address",
+    "name": "",
+    "type": "address"
+   }
+  ],
+  "stateMutability": "view",
+  "type": "function"
+ },
+ {
+  "inputs": [
+   {
+    "internalType": "uint256",
+    "name": "assets",
+    "type": "uint256"
+   },
+   {
+    "internalType": "bytes",
+    "name": "data",
+    "type": "bytes"
+   }
+  ],
+  "name": "onMorphoFlashLoan",
+  "outputs": [],
+  "stateMutability": "nonpayable",
+  "type": "function"
+ },
+ {
+  "inputs": [],
+  "name": "owner",
+  "outputs": [
+   {
+    "internalType": "address",
+    "name": "",
+    "type": "address"
+   }
+  ],
+  "stateMutability": "view",
+  "type": "function"
+ },
+ {
+  "inputs": [
+   {
+    "components": [
+     {
+      "internalType": "address",
+      "name": "loanToken",
+      "type": "address"
+     },
+     {
+      "internalType": "uint256",
+      "name": "loanAmount",
+      "type": "uint256"
+     },
+     {
+      "internalType": "address",
+      "name": "buyPool",
+      "type": "address"
+     },
+     {
+      "internalType": "uint256[]",
+      "name": "strategyIds",
+      "type": "uint256[]"
+     },
+     {
+      "internalType": "uint128[]",
+      "name": "wbtcAmounts",
+      "type": "uint128[]"
+     },
+     {
+      "internalType": "address",
+      "name": "carbonTarget",
+      "type": "address"
+     },
+     {
+      "internalType": "address",
+      "name": "backPool",
+      "type": "address"
+     },
+     {
+      "internalType": "uint256",
+      "name": "minProfit",
+      "type": "uint256"
+     }
+    ],
+    "internalType": "struct CarbonFlashArb.Params",
+    "name": "p",
+    "type": "tuple"
+   }
+  ],
+  "name": "run",
+  "outputs": [],
+  "stateMutability": "nonpayable",
+  "type": "function"
+ },
+ {
+  "inputs": [
+   {
+    "internalType": "int256",
+    "name": "a0",
+    "type": "int256"
+   },
+   {
+    "internalType": "int256",
+    "name": "a1",
+    "type": "int256"
+   },
+   {
+    "internalType": "bytes",
+    "name": "",
+    "type": "bytes"
+   }
+  ],
+  "name": "uniswapV3SwapCallback",
+  "outputs": [],
+  "stateMutability": "nonpayable",
+  "type": "function"
+ }
+]

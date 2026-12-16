@@ -10,6 +10,9 @@ optimizer_runs = 200
 via_ir = true
 fs_permissions = [{ access = "read", path = "./" }]
 
+[rpc_endpoints]
+mainnet = "https://ethereum-rpc.publicnode.com"
+
 [fmt]
 line_length = 100
 single_quote = true

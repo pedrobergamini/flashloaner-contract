@@ -77,13 +77,13 @@ directions with `minProfit = 0`. Result at block 26,646,021 (Dec 16, about 6 PM 
 These runs use the V4 USDC/cbBTC 0.3% pool on purpose; picking the best pool for each hop loses less but still loses
 (best-pool quotes: forward −$7.61 on ~$1K, reverse −$1.79 on ~$1K at block 26,645,977).
 
-Foundry version: `forge test --match-contract BtcLoopFlashArbForkTest --fork-url $RPC_URL -vv`
+Foundry version: `forge test --match-contract BtcLoopFlashArbForkTest -vv`
 (`test/BtcLoopFlashArb.fork.t.sol`; it expects `Shortfall` at every size and checks only the owner can call `run`).
 
 ### Deploying (you do this yourself, only if a fork test shows profit)
 1. Put your key in a local `.env` only (never commit it). `PRIVATE_KEY=...`, `RPC_URL=...`
 2. Run the fork test first and make sure `run` would actually profit at the size you want.
-3. Deploy: `forge create src/live/BtcLoopFlashArb.sol:BtcLoopFlashArb --rpc-url $RPC_URL --private-key $PRIVATE_KEY`
+3. Deploy: `forge create src/live/BtcLoopFlashArb.sol:BtcLoopFlashArb --rpc-url mainnet --private-key $PRIVATE_KEY`
    (`BtcLoopFlashArb.initcode.hex` / `.abi.json` are here too, for deploying from a wallet).
 4. Call `run(hops, wbtcAmount, minProfit)` from the deploying wallet. Set `minProfit` to at least 0.3% of the size
    plus your gas, so an unprofitable block reverts instead of losing money.
