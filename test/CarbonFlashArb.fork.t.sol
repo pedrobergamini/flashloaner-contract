@@ -54,10 +54,16 @@ contract CarbonFlashArbForkTest is Test {
                 assertEq(bytes4(err), CarbonFlashArb.Shortfall.selector, "unexpected revert");
                 bytes memory a = new bytes(err.length - 4);
                 for (uint256 j; j < a.length; j++) a[j] = err[j + 4];
-                (uint256 borrowed, uint256 returned,) = abi.decode(a, (uint256, uint256, uint256));
-                emit log_named_uint("borrowed USDT (6 dec)", borrowed);
-                emit log_named_uint("returned USDT (6 dec)", returned);
-            }
+                (uint256 borrowed, uint256 wbtc, uint256 carbonUsdc, uint256 back,) =
+                    abi.decode(a, (uint256, uint256, uint256, uint256, uint256));
+                // USDT/USDC: 6 decimals ($1 = 1,000,000). WBTC: 8 decimals (1 WBTC = 100,000,000 sats).
+                emit log_named_decimal_uint("1. USDT borrowed from Morpho ($)", borrowed, 6);
+                emit log_named_decimal_uint("2. WBTC bought on Uniswap", wbtc, 8);
+                emit log_named_decimal_uint("   Uniswap price paid ($ per WBTC)", borrowed * 1e8 / (wbtc == 0 ? 1 : wbtc), 6);
+                emit log_named_decimal_uint("3. WBTC sent to Carbon", wbtc, 8);
+                emit log_named_decimal_uint("   USDC Carbon paid ($)", carbonUsdc, 6);
+                emit log_named_decimal_uint("4. USDT after USDC->USDT ($)", back, 6);
+                emit log_named_decimal_uint("   LOSS ($)", borrowed > back ? borrowed - back : 0, 6);            }
         }
     }
 

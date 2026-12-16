@@ -64,7 +64,8 @@ contract CarbonFlashArb {
 
     error NotOwner();
     error BadParams();
-    error Shortfall(uint256 borrowed, uint256 returned, uint256 minProfit);
+    /// Every step of the loop, so a failed run shows exactly what each venue paid.
+    error Shortfall(uint256 borrowed, uint256 wbtcBought, uint256 carbonPaid, uint256 returned, uint256 minProfit);
 
     constructor() {
         owner = msg.sender;
@@ -102,7 +103,7 @@ contract CarbonFlashArb {
         // 3. Back to the borrowed token if Carbon paid in something else.
         uint256 back = p.carbonTarget == p.loanToken ? got : _swapV3(p.backPool, p.carbonTarget, p.loanToken, got);
 
-        if (back < assets + p.minProfit) revert Shortfall(assets, back, p.minProfit);
+        if (back < assets + p.minProfit) revert Shortfall(assets, wbtc, got, back, p.minProfit);
         _transfer(p.loanToken, owner, back - assets);
         _approve(p.loanToken, MORPHO, assets);
     }
