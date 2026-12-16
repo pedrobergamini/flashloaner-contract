@@ -223,6 +223,159 @@ def simulate(buy: Pool, sell: Pool, size_raw: float, gas_raw: float, flash_fee: 
     return back - size_raw * (1 + flash_fee) - gas_raw, ok1 and ok2
 
 
+# ---------------------------------------------------------------- evaluation
+@dataclass
+class Config:
+    sizes: tuple = (1000.0, 5000.0, 25000.0)  # USD
+    thin_usd: float = 100_000
+    off_market_pct: float = 2.0
+    gas_units: int = 350_000
+    flash_fee_bps: float = 5.0
+    min_net_pct: float = 0.3
+
+    @classmethod
+    def from_args(cls, a):
+        return cls(tuple(float(x) for x in str(a.sizes).split(",")), a.thin_usd,
+                   a.off_market_pct, a.gas_units, a.flash_fee_bps, a.min_net_pct)
+
+
+@dataclass
+class PairResult:
+    pair: tuple[str, str]
+    pools: list
+    gross_all: float | None = None  # widest gap over all modelled pools, %
+    net_fees_all: float | None = None
+    all_lo: Pool | None = None
+    all_hi: Pool | None = None
+    gross_deep: float | None = None  # same, non-thin pools only
+    net_fees_deep: float | None = None
+    deep_lo: Pool | None = None
+    deep_hi: Pool | None = None
+    best_net_usd: float | None = None  # best non-thin route after every cost
+    best_size: float | None = None
+    best_buy: Pool | None = None
+    best_sell: Pool | None = None
+    best_in_tick: bool = True
+
+    @property
+    def best_net_pct(self):
+        return None if self.best_net_usd is None else self.best_net_usd / self.best_size * 100
+
+
+@dataclass
+class Evaluation:
+    header: dict
+    cfg: Config
+    usd: dict
+    gas_usd: float
+    pairs: list
+
+    def opportunities(self):
+        """Routes between non-thin pools that clear every cost and the minimum net %."""
+        return [r for r in self.pairs if r.best_net_usd is not None and r.best_net_usd > 0
+                and r.best_net_pct >= self.cfg.min_net_pct]
+
+
+def _gap(pools):
+    lo = min(pools, key=lambda p: p.price)
+    hi = max(pools, key=lambda p: p.price)
+    gross = (hi.price / lo.price - 1) * 100
+    return gross, gross - (lo.fee_pips + hi.fee_pips) / 1e4, lo, hi
+
+
+def evaluate(header, pools, gas_price, cfg: Config) -> Evaluation:
+    dec = header["decimals"]
+    price_pools(pools, dec)
+    usd = usd_prices(pools, dec)
+    set_tvl(pools, dec, usd, cfg.thin_usd, cfg.off_market_pct)
+    gas_wei = gas_price * cfg.gas_units + header["l1_fee_upper_bound_wei"]
+    gas_usd = gas_wei / 1e18 * usd.get("WETH", 0.0)
+    flash_fee = cfg.flash_fee_bps / 1e4
+    results = []
+    for pair in PAIRS:
+        base, quote = pair
+        group = sorted((p for p in pools if p.pair == pair), key=lambda p: -p.tvl_usd)
+        r = PairResult(pair, group)
+        live = [p for p in group if p.modelled and "OFF_MARKET" not in p.flags]
+        if len(live) >= 2:
+            r.gross_all, r.net_fees_all, r.all_lo, r.all_hi = _gap(live)
+        deep = [p for p in live if "THIN" not in p.flags]
+        if len(deep) >= 2:
+            r.gross_deep, r.net_fees_deep, r.deep_lo, r.deep_hi = _gap(deep)
+            if quote in usd:
+                unit = 10 ** dec[quote] / usd[quote]
+                for buy in deep:
+                    for sell in deep:
+                        if buy is sell or buy.price >= sell.price:
+                            continue
+                        for size in cfg.sizes:
+                            net_raw, ok = simulate(buy, sell, size * unit, gas_usd * unit, flash_fee)
+                            net = net_raw / unit
+                            if r.best_net_usd is None or net > r.best_net_usd:
+                                (r.best_net_usd, r.best_size, r.best_buy, r.best_sell,
+                                 r.best_in_tick) = (net, size, buy, sell, ok)
+        results.append(r)
+    return Evaluation(header, cfg, usd, gas_usd, results)
+
+
+def print_report(ev: Evaluation, gas_price: int, gas_block=None):
+    cfg, header = ev.cfg, ev.header
+    when = datetime.fromtimestamp(header["timestamp"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    n_pools = sum(len(r.pools) for r in ev.pairs)
+    print(f"# Base pool scan, block {header['block']:,} ({when})")
+    print(f"- {n_pools} pools found across {len(DEXES)} DEX deployments for {len(PAIRS)} pairs.")
+    print(f"- USD values take USDC = $1. WETH = ${ev.usd.get('WETH', 0):,.2f} from the deepest WETH/USDC pool.")
+    gp_note = f" (read at block {int(gas_block, 16):,})" if isinstance(gas_block, str) else ""
+    print(f"- Gas per arb tx: eth_gasPrice {gas_price / 1e9:g} gwei{gp_note} x {cfg.gas_units:,} gas "
+          f"(assumed) + L1 data fee upper bound {header['l1_fee_upper_bound_wei'] / 1e9:g} gwei-ETH "
+          f"for {L1_TX_BYTES} bytes (GasPriceOracle 0x4200..000F) = ${ev.gas_usd:.4f}")
+    print(f"- Flash loan fee {cfg.flash_fee_bps:g} bps. THIN = TVL under ${cfg.thin_usd:,.0f}. "
+          f"OFF_MARKET = over {cfg.off_market_pct:g}% from the pair's median pool.\n")
+    for r in ev.pairs:
+        base, quote = r.pair
+        print(f"## {base}/{quote}: {len(r.pools)} pools, price = {quote} per 1 {base}\n")
+        print("| pool | address | fee | price | TVL (USD) | flags |")
+        print("|---|---|---:|---:|---:|---|")
+        for p in r.pools:
+            price = f"{p.price:,.6g}" if p.price else "-"
+            print(f"| {p.label} | `{p.address}` | {p.fee_pips / 1e4:g}% | {price} | "
+                  f"{p.tvl_usd:,.0f} | {' '.join(p.flags)} |")
+        print()
+        if r.gross_all is None:
+            print("Fewer than two pools with a usable price; no gap.\n")
+            continue
+        print(f"- Widest gap, any size of pool: buy on {r.all_lo.label}, sell on {r.all_hi.label}: gross "
+              f"{r.gross_all:.4f}%, net of both fees {r.net_fees_all:+.4f}% "
+              "(before gas, flash fee and price impact).")
+        if r.gross_deep is not None:
+            print(f"- Widest gap between non-thin pools: buy on {r.deep_lo.label}, sell on "
+                  f"{r.deep_hi.label}: gross {r.gross_deep:.4f}%, net of both fees {r.net_fees_deep:+.4f}%.")
+        if r.best_net_usd is None:
+            print("- No route between two non-thin pools.\n")
+            continue
+        verdict = "passes" if r.best_net_pct >= cfg.min_net_pct else "fails"
+        print(f"- Best non-thin route: buy on {r.best_buy.label}, sell on {r.best_sell.label}, "
+              f"${r.best_size:,.0f}: net ${r.best_net_usd:,.2f} ({r.best_net_pct:+.4f}%) after both "
+              f"fees, flash fee, price impact and gas. It {verdict} the {cfg.min_net_pct}% minimum."
+              + ("" if r.best_in_tick else " Impact is approximate: the trade crosses a tick boundary."))
+        print()
+
+    print("## Summary\n")
+    print("All pools includes THIN and dust pools, which cannot absorb a real trade.\n")
+    print("| pair | widest gap, all pools (net of fees) | widest gap, non-thin pools (net of fees) "
+          "| best non-thin route | size | net after all costs |")
+    print("|---|---:|---:|---|---:|---:|")
+    for r in ev.pairs:
+        pair = "/".join(r.pair)
+        all_cell = "-" if r.gross_all is None else f"{r.gross_all:.4f}% ({r.net_fees_all:+.4f}%)"
+        deep_cell = ("only one non-thin pool" if r.gross_deep is None
+                     else f"{r.gross_deep:.4f}% ({r.net_fees_deep:+.4f}%)")
+        tail = ("none | - | -" if r.best_net_usd is None else
+                f"{r.best_buy.label} -> {r.best_sell.label} | ${r.best_size:,.0f} | "
+                f"${r.best_net_usd:,.2f} ({r.best_net_pct:+.4f}%)")
+        print(f"| {pair} | {all_cell} | {deep_cell} | {tail} |")
+
+
 # ---------------------------------------------------------------- I/O
 def rpc(url: str, method: str, params: list):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
@@ -279,97 +432,8 @@ def main():
             "eth_gasPrice": hex(gas_price), "eth_gasPrice_block": gas_block,
         }, indent=1) + "\n")
 
-    dec = header["decimals"]
-    price_pools(pools, dec)
-    usd = usd_prices(pools, dec)
-    set_tvl(pools, dec, usd, args.thin_usd, args.off_market_pct)
-
-    eth_usd = usd.get("WETH", 0.0)
-    gas_wei = gas_price * args.gas_units + header["l1_fee_upper_bound_wei"]
-    gas_usd = gas_wei / 1e18 * eth_usd
-    flash_fee = args.flash_fee_bps / 1e4
-    sizes = [float(s) for s in args.sizes.split(",")]
-
-    when = datetime.fromtimestamp(header["timestamp"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    print(f"# Base pool scan, block {header['block']:,} ({when})")
-    print(f"- {len(pools)} pools found across {len(DEXES)} DEX deployments for {len(PAIRS)} pairs.")
-    print(f"- USD values take USDC = $1. WETH = ${eth_usd:,.2f} from the deepest WETH/USDC pool.")
-    gp_note = f" (read at block {int(gas_block, 16):,})" if isinstance(gas_block, str) else ""
-    print(f"- Gas per arb tx: eth_gasPrice {gas_price / 1e9:g} gwei{gp_note} x {args.gas_units:,} gas "
-          f"(assumed) + L1 data fee upper bound {header['l1_fee_upper_bound_wei'] / 1e9:g} gwei-ETH "
-          f"for {L1_TX_BYTES} bytes (GasPriceOracle 0x4200..000F) = ${gas_usd:.4f}")
-    print(f"- Flash loan fee {args.flash_fee_bps:g} bps. THIN = TVL under ${args.thin_usd:,.0f}. "
-          f"OFF_MARKET = over {args.off_market_pct:g}% from the pair's median pool.\n")
-
-    rows = []
-    for pair in PAIRS:
-        base, quote = pair
-        group = sorted((p for p in pools if p.pair == pair), key=lambda p: -p.tvl_usd)
-        print(f"## {base}/{quote}: {len(group)} pools, price = {quote} per 1 {base}\n")
-        print("| pool | address | fee | price | TVL (USD) | flags |")
-        print("|---|---|---:|---:|---:|---|")
-        for p in group:
-            price = f"{p.price:,.6g}" if p.price else "-"
-            print(f"| {p.label} | `{p.address}` | {p.fee_pips / 1e4:g}% | {price} | "
-                  f"{p.tvl_usd:,.0f} | {' '.join(p.flags)} |")
-        print()
-
-        live = [p for p in group if p.modelled and "OFF_MARKET" not in p.flags]
-        if len(live) < 2:
-            print("Fewer than two pools with a usable price; no gap.\n")
-            continue
-        lo, hi = min(live, key=lambda p: p.price), max(live, key=lambda p: p.price)
-        gross = (hi.price / lo.price - 1) * 100
-        fees = (lo.fee_pips + hi.fee_pips) / 1e4
-        print(f"- Widest gap, any size of pool: buy on {lo.label}, sell on {hi.label}: gross "
-              f"{gross:.4f}%, both fees {fees:.4f}%, net of fees {gross - fees:+.4f}% "
-              "(before gas, flash fee and price impact).")
-
-        tradable = [p for p in live if "THIN" not in p.flags]
-        ng = nf = None
-        if len(tradable) >= 2:
-            tlo = min(tradable, key=lambda p: p.price)
-            thi = max(tradable, key=lambda p: p.price)
-            ng = (thi.price / tlo.price - 1) * 100
-            nf = ng - (tlo.fee_pips + thi.fee_pips) / 1e4
-            print(f"- Widest gap between non-thin pools: buy on {tlo.label}, sell on {thi.label}: "
-                  f"gross {ng:.4f}%, net of both fees {nf:+.4f}%.")
-        best = None
-        if quote in usd:
-            unit = 10 ** dec[quote] / usd[quote]
-            for buy in tradable:
-                for sell in tradable:
-                    if buy is sell or buy.price >= sell.price:
-                        continue
-                    for size in sizes:
-                        net_raw, ok = simulate(buy, sell, size * unit, gas_usd * unit, flash_fee)
-                        net = net_raw / unit
-                        if best is None or net > best[0]:
-                            best = (net, size, buy, sell, ok)
-        if best is None:
-            print("- No route between two non-thin pools.\n")
-            rows.append((f"{base}/{quote}", gross, gross - fees, ng, nf, None, None, None, ""))
-            continue
-        net, size, buy, sell, ok = best
-        pct = net / size * 100
-        verdict = "passes" if pct >= args.min_net_pct else "fails"
-        print(f"- Best non-thin route: buy on {buy.label}, sell on {sell.label}, ${size:,.0f}: net "
-              f"${net:,.2f} ({pct:+.4f}%) after both fees, flash fee, price impact and gas. "
-              f"It {verdict} the {args.min_net_pct}% minimum."
-              + ("" if ok else " Impact is approximate: the trade crosses a tick boundary."))
-        print()
-        rows.append((f"{base}/{quote}", gross, gross - fees, ng, nf, net, size, pct,
-                     f"{buy.label} -> {sell.label}"))
-
-    print("## Summary\n")
-    print("All pools includes THIN and dust pools, which cannot absorb a real trade.\n")
-    print("| pair | widest gap, all pools (net of fees) | widest gap, non-thin pools (net of fees) "
-          "| best non-thin route | size | net after all costs |")
-    print("|---|---:|---:|---|---:|---:|")
-    for pair, g, nf_all, ng, nf, net, size, pct, route in rows:
-        thin_cell = "only one non-thin pool" if ng is None else f"{ng:.4f}% ({nf:+.4f}%)"
-        tail = "none | - | -" if net is None else f"{route} | ${size:,.0f} | ${net:,.2f} ({pct:+.4f}%)"
-        print(f"| {pair} | {g:.4f}% ({nf_all:+.4f}%) | {thin_cell} | {tail} |")
+    ev = evaluate(header, pools, gas_price, Config.from_args(args))
+    print_report(ev, gas_price, gas_block)
 
 if __name__ == "__main__":
     main()

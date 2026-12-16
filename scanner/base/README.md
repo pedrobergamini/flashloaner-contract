@@ -72,3 +72,64 @@ forge inspect BasePoolLens bytecode --via-ir --optimizer-runs 1 > scanner/base/B
 
 Snapshots record the SHA-256 of the creation code they were taken with, and `--replay` refuses a
 snapshot taken with a different build.
+
+## Live watcher and alerts
+
+`watch.py` runs the same scan on every new block and alerts you when a route between non-thin
+pools clears **every** cost (both swap fees, flash loan fee, price impact, gas) by at least
+`MIN_NET_PCT` (0.3%) and `MIN_NET_USD` ($1). It is read-only: it never trades, signs or deploys.
+
+What it writes to `LOG_DIR`:
+
+- `scans-YYYY-MM-DD.jsonl`: one line per scanned block with each pair's widest non-thin gap and best net route.
+- `opportunities.jsonl`: every block where a route passed, with both pools, prices, TVL, size and net.
+- `stats.json`: the hit rate. `python3 scanner/base/watch.py --stats` prints it: blocks scanned and
+  skipped, % of blocks with a profitable route, how many separate openings, how long each lasted
+  (in blocks), the best net seen per pair, and how often the gap merely beat the swap fees.
+
+Alerts go to Telegram (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`) and/or Discord
+(`DISCORD_WEBHOOK_URL`): one when a route opens (then quiet for that route for
+`ALERT_COOLDOWN_SECONDS`), one at start-up, one after 10 failed scans in a row, and a hit-rate
+summary at 00:00 UTC. With no channel set, alerts are printed to the log.
+
+### Set up alerts
+
+- Telegram: message @BotFather, `/newbot`, copy the token. Send your bot any message, then open
+  `https://api.telegram.org/bot<token>/getUpdates` and copy `chat.id`.
+- Discord: channel settings, Integrations, Webhooks, New Webhook, Copy Webhook URL.
+- Check: `python3 scanner/base/watch.py --test-alert`.
+
+### Run it on your server
+
+You need Python 3.9+ (standard library only) or Docker, and a Base RPC URL. Each scanned block
+costs 3 RPC requests (`eth_blockNumber`, one heavy `eth_call`, `eth_gasPrice`), about 130k a day at
+one scan per block. A free public RPC will rate-limit that, so use a paid endpoint or raise
+`BLOCK_STRIDE`.
+
+```bash
+cp scanner/base/watch.env.example scanner/base/watch.env   # fill in RPC_URL and an alert channel
+chmod 600 scanner/base/watch.env
+
+# quick check: one scan, then exit
+set -a; . scanner/base/watch.env; set +a
+python3 scanner/base/watch.py --once
+```
+
+Docker (restarts on reboot, logs in a named volume):
+
+```bash
+docker compose -f deploy/base-watch/docker-compose.yml up -d --build
+docker compose -f deploy/base-watch/docker-compose.yml logs -f
+docker compose -f deploy/base-watch/docker-compose.yml exec base-watch python3 /app/watch.py --stats
+```
+
+systemd (no Docker): follow the steps at the top of `deploy/base-watch/base-watch.service`,
+then `journalctl -u base-watch -f`. Stats: `sudo -u basewatch env LOG_DIR=/var/lib/base-watch/logs python3 /opt/flashloaner-contract/scanner/base/watch.py --stats`.
+
+### Reading the results honestly
+
+- An alert means the numbers at that block clear every cost on this model. It is not a fill.
+  MEV searchers see the same block and usually close a gap within one or two blocks. The
+  episode length in `stats.json` shows how long gaps actually stay open.
+- V3 price impact is approximate when the trade crosses a tick; the alert says so. Re-quote on a fork before anything goes live.
+- The 350k gas figure is an assumption until measured on a fork. On Base, gas is about $0.003 and rarely decides anything.

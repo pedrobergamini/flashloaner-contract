@@ -1,0 +1,29 @@
+# Read-only Base gap watcher as a systemd service.
+#   sudo useradd --system --create-home --home-dir /var/lib/base-watch basewatch
+#   sudo git clone https://github.com/513outlaw/flashloaner-contract /opt/flashloaner-contract
+#   sudo cp /opt/flashloaner-contract/scanner/base/watch.env.example /etc/base-watch.env
+#   sudo chmod 600 /etc/base-watch.env && sudo chown basewatch /etc/base-watch.env   # then edit it
+#   sudo cp /opt/flashloaner-contract/deploy/base-watch/base-watch.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now base-watch
+#   journalctl -u base-watch -f
+[Unit]
+Description=Base DEX gap watcher (read-only, alerts only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=basewatch
+WorkingDirectory=/opt/flashloaner-contract
+EnvironmentFile=/etc/base-watch.env
+Environment=LOG_DIR=/var/lib/base-watch/logs PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/flashloaner-contract/scanner/base/watch.py
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/base-watch
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

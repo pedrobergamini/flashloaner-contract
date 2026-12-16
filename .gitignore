@@ -8,3 +8,5 @@ broadcast
 coverage
 coverage.json
 __pycache__
+scanner/base/watch.env
+watch-logs/
