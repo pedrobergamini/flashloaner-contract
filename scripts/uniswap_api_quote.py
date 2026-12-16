@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quote-only: Uniswap Trading API /quote vs. each pool's own on-chain quote.
+"""Quote-only, in dollars: Uniswap Trading API /quote vs. each pool's own on-chain quote.
 
 Nothing here signs, swaps or submits an order. It only reads.
 
@@ -122,42 +122,64 @@ def api_output(resp):
     return int(out) if out is not None else None
 
 
-def onchain_quotes(tin, tout, amount_raw):
-    """Each pool's own exact-input quote. Native ETH is treated as WETH for V3 pools."""
-    rows = []
-    a3 = WETH if tin == NATIVE else tin
-    b3 = WETH if tout == NATIVE else tout
+def pool_list():
+    """(name, where, kind, info) for each of the user's pools."""
+    out = []
     for name, pool in V3_POOLS.items():
-        t0 = call(pool, "0x0dfe1681")
-        t1 = call(pool, "0xd21220a7")
-        fee = call(pool, "0xddca3f43")
-        if not (t0 and t1 and fee):
-            continue
-        pair = {"0x" + t0[24:], "0x" + t1[24:]}
-        if {a3.lower(), b3.lower()} != pair:
-            continue
-        data = "0xc6a5026a" + w(a3) + w(b3) + w(amount_raw) + w(int(fee, 16)) + w(0)
-        r = call(QUOTER_V3, data)
-        rows.append((name, pool, int(r[:64], 16) if r else None))
-    for name, (c0, c1, fee, ts, hooks) in V4_POOLS.items():
+        t0, t1, fee = call(pool, "0x0dfe1681"), call(pool, "0xd21220a7"), call(pool, "0xddca3f43")
+        if t0 and t1 and fee:
+            out.append((name, pool, "v3", ("0x" + t0[24:], "0x" + t1[24:], int(fee, 16))))
+    for name, key in V4_POOLS.items():
+        out.append((name, f"{key[0][:6]}/{key[1][:6]} fee {key[2]}", "v4", key))
+    return out
+
+
+def pool_quote(kind, info, tin, tout, amount_raw):
+    """The pool's own exact-input quote, or None if the pool doesn't hold this pair."""
+    if kind == "v3":
+        a3 = WETH if tin == NATIVE else tin
+        b3 = WETH if tout == NATIVE else tout
+        t0, t1, fee = info
+        if {a3.lower(), b3.lower()} != {t0.lower(), t1.lower()}:
+            return None
+        r = call(QUOTER_V3, "0xc6a5026a" + w(a3) + w(b3) + w(amount_raw) + w(fee) + w(0))
+    else:
+        c0, c1, fee, ts, hooks = info
         if {tin.lower(), tout.lower()} != {c0.lower(), c1.lower()}:
-            continue
-        zero_for_one = 1 if tin.lower() == c0.lower() else 0
-        data = ("0xaa9d21cb" + w(0x20) + w(c0) + w(c1) + w(fee) + w(ts) + w(hooks)
-                + w(zero_for_one) + w(amount_raw) + w(0x100) + w(0))
-        r = call(QUOTER_V4, data)
-        rows.append((name, f"{c0[:6]}/{c1[:6]} fee {fee}", int(r[:64], 16) if r else None))
-    return rows
+            return None
+        zf = 1 if tin.lower() == c0.lower() else 0
+        r = call(QUOTER_V4, "0xaa9d21cb" + w(0x20) + w(c0) + w(c1) + w(fee) + w(ts) + w(hooks)
+                 + w(zf) + w(amount_raw) + w(0x100) + w(0))
+    return int(r[:64], 16) if r else 0
+
+
+USDC = TOKENS["USDC"][0]
+
+
+def usd_price(addr, dec, chain, swapper):
+    """Dollars per 1 token, from the Uniswap API quoting the token into USDC."""
+    if addr.lower() == USDC.lower():
+        return 1.0, "USDC"
+    amt = 10 ** dec // 100  # quote 0.01 token so the price isn't hurt by size
+    resp, err = api_quote(addr, USDC, amt, chain, swapper)
+    if resp and api_output(resp):
+        return api_output(resp) / 1e6 * 100, "Uniswap API quote to USDC"
+    return None, err
+
+
+def money(x):
+    return f"-${-x:,.2f}" if x < 0 else f"${x:,.2f}"
 
 
 def main():
-    p = argparse.ArgumentParser(description="Quote-only Uniswap API vs on-chain pool quotes")
+    p = argparse.ArgumentParser(description="Quote-only Uniswap API vs on-chain pool quotes, in dollars")
     p.add_argument("token_in")
     p.add_argument("token_out")
     p.add_argument("amount", type=float, help="amount of token_in, in whole tokens")
     p.add_argument("--chain", type=int, default=1)
     p.add_argument("--decimals-in", type=int)
     p.add_argument("--decimals-out", type=int)
+    p.add_argument("--gas", type=int, default=250_000, help="gas units for a flash loan + 2 swaps (estimate)")
     p.add_argument("--swapper", default=os.environ.get("SWAPPER", "0x000000000000000000000000000000000000dEaD"),
                    help="address the API quotes for; no transaction is ever sent")
     a = p.parse_args()
@@ -165,28 +187,66 @@ def main():
     tin, din = resolve(a.token_in, a.chain, a.decimals_in)
     tout, dout = resolve(a.token_out, a.chain, a.decimals_out)
     amt = int(round(a.amount * 10 ** din))
+    have_rpc = bool(os.environ.get("RPC_URL")) and a.chain == 1
 
-    print(f"{a.amount} {a.token_in} -> {a.token_out}, chain {a.chain}")
-    if os.environ.get("RPC_URL"):
-        blk = rpc("eth_blockNumber", [])
-        print(f"block {int(blk['result'], 16)}")
+    px_in, src = usd_price(tin, din, a.chain, a.swapper)
+    px_out, _ = usd_price(tout, dout, a.chain, a.swapper)
+    if px_in is None or px_out is None:
+        sys.exit(f"Can't get dollar prices from the Uniswap API: {src}")
+
+    print(f"{a.amount} {a.token_in} -> {a.token_out} (chain {a.chain})", end="")
+    if have_rpc:
+        print(f", block {int(rpc('eth_blockNumber', [])['result'], 16)}", end="")
+    print()
+    print(f"Prices ({src}): 1 {a.token_in} = {money(px_in)}, 1 {a.token_out} = {money(px_out)}")
+    print(f"You put in: {a.amount} {a.token_in} = {money(a.amount * px_in)}")
+    print()
 
     resp, err = api_quote(tin, tout, amt, a.chain, a.swapper)
     if err:
         print(f"Uniswap API: {err}")
     else:
-        out = api_output(resp)
-        q = resp.get("quote", {})
-        gas = q.get("gasFeeUSD")
-        print(f"Uniswap API ({resp.get('routing')}): {out / 10**dout if out is not None else '?'} {a.token_out}"
-              + (f"  gas ~${float(gas):.2f}" if gas else ""))
+        out = api_output(resp) / 10 ** dout
+        print(f"Uniswap API best route: you get {out:.8f} {a.token_out} = {money(out * px_out)}")
 
-    if os.environ.get("RPC_URL") and a.chain == 1:
-        for name, where, out in onchain_quotes(tin, tout, amt):
-            val = f"{out / 10**dout:.8f}" if out is not None else "quote failed"
-            print(f"{name} ({where}): {val} {a.token_out}")
-    elif a.chain == 1:
-        print("RPC_URL not set: on-chain pool quotes skipped")
+    if not have_rpc:
+        print("RPC_URL not set: pool quotes and round trips skipped")
+        return
+
+    pools = pool_list()
+    buys = []
+    for name, where, kind, info in pools:
+        o = pool_quote(kind, info, tin, tout, amt)
+        if o is None:
+            continue
+        buys.append((name, kind, info, o))
+        print(f"{name}: you get {o / 10**dout:.8f} {a.token_out} = {money(o / 10**dout * px_out)}")
+
+    gp = int(rpc("eth_gasPrice", [])["result"], 16)
+    eth_px = px_in if tin == NATIVE or tin.lower() == WETH.lower() else usd_price(NATIVE, 18, a.chain, a.swapper)[0]
+    gas_usd = a.gas * gp / 1e18 * (eth_px or 0)
+    print()
+    print(f"Round trips (buy {a.token_out} in one pool, sell it back in another). "
+          f"Gas ~{money(gas_usd)} ({a.gas:,} gas at {gp / 1e9:.3f} gwei, an estimate):")
+    results = []
+    for bname, _, _, got in buys:
+        if not got:
+            continue
+        for sname, _, kind, info in pools:
+            if sname == bname:
+                continue
+            back = pool_quote(kind, info, tout, tin, got)
+            if not back:
+                continue
+            put = a.amount * px_in
+            ret = back / 10 ** din * px_in
+            results.append((ret - put - gas_usd, bname, sname, put, ret))
+    for pnl, bname, sname, put, ret in sorted(results, reverse=True)[:6]:
+        word = "PROFIT" if pnl > 0 else "LOSS"
+        print(f"Buy on {bname}, sell on {sname}: put in {money(put)}, get back {money(ret)}, "
+              f"{word} {money(pnl)} after gas")
+    if not results:
+        print("No two of your pools trade this pair both ways.")
 
 
 if __name__ == "__main__":
