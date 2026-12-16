@@ -23,6 +23,16 @@
    },
    {
     "internalType": "uint256",
+    "name": "wbtcBought",
+    "type": "uint256"
+   },
+   {
+    "internalType": "uint256",
+    "name": "carbonPaid",
+    "type": "uint256"
+   },
+   {
+    "internalType": "uint256",
     "name": "returned",
     "type": "uint256"
    },
