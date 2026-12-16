@@ -174,6 +174,43 @@ contract BalancerUniWbtcLoopForkTest is Test {
         }
     }
 
+    /// One transaction, many swaps: run it with
+    ///   forge test --match-test test_repeatedSwaps -vv
+    function test_repeatedSwaps() public {
+        uint256[4] memory chunks = [uint256(240), 480, 960, 3_000]; // sats per round (about $0.11, $0.21, $0.42, $1.32)
+        for (uint256 c; c < chunks.length; c++) {
+            for (uint256 n = 1; n <= 5; n++) {
+                emit log("------------------------------------------------");
+                emit log_named_uint("sats per round", chunks[c]);
+                emit log_named_uint("rounds in this one transaction", n);
+                uint256 g = gasleft();
+                try this.runRepeated(chunks[c], n) returns (uint256 back, uint256 wethUni, uint256 wethBal) {
+                    uint256 used = g - gasleft();
+                    _print(chunks[c] * n, wethUni, wethBal, back, _uniAfter, _balAfter);
+                    _gas(used);
+                } catch (bytes memory err) {
+                    uint256 used = g - gasleft();
+                    if (bytes4(err) != Shortfall.selector) {
+                        emit log("   reverted inside a swap");
+                        continue;
+                    }
+                    bytes memory a = new bytes(err.length - 4);
+                    for (uint256 j; j < a.length; j++) a[j] = err[j + 4];
+                    (uint256 borrowed, uint256 wu, uint256 wb, uint256 back, uint256 ua, uint256 ba) =
+                        abi.decode(a, (uint256, uint256, uint256, uint256, uint256, uint256));
+                    _print(borrowed, wu, wb, back, ua, ba);
+                    _gas(used);
+                }
+            }
+        }
+    }
+
+    function _gas(uint256 used) internal {
+        uint256 gasPrice = vm.envOr("GAS_PRICE_WEI", uint256(block.basefee + 1e7));
+        emit log_named_uint("   gas used (approx)", used);
+        emit log_named_decimal_uint("   gas cost ($)", _usd(used * gasPrice), 6);
+    }
+
     // ---- the loop itself ----
 
     uint256 private _wethUni;
@@ -184,30 +221,47 @@ contract BalancerUniWbtcLoopForkTest is Test {
     function runLoop(uint256 amount) external returns (uint256 back, uint256 wethUni, uint256 wethBal) {
         require(msg.sender == address(this), "self only");
         uint256 before = IERC20L(WBTC).balanceOf(address(this));
-        IMorphoL(MORPHO).flashLoan(WBTC, amount, "");
+        IMorphoL(MORPHO).flashLoan(WBTC, amount, abi.encode(amount, uint256(1)));
         back = IERC20L(WBTC).balanceOf(address(this)) - before + amount; // what came back before repaying
         return (back, _wethUni, _wethBal);
     }
 
-    function onMorphoFlashLoan(uint256 assets, bytes calldata) external {
-        require(msg.sender == MORPHO, "not morpho");
-        // 2. Sell the WBTC on Uniswap V3 0.05% (WBTC is token0, so zeroForOne = true).
-        (, int256 a1) = IUniV3PoolL(UNI_WBTC_WETH_05).swap(address(this), true, int256(assets), MIN_SQRT_PLUS_1, "");
-        uint256 wethUni = uint256(-a1);
+    /// Same loop, but split into `rounds` back-to-back pairs of swaps inside ONE flash-loan transaction.
+    function runRepeated(uint256 chunk, uint256 rounds) external returns (uint256 back, uint256 wethUni, uint256 wethBal) {
+        require(msg.sender == address(this), "self only");
+        uint256 amount = chunk * rounds;
+        uint256 before = IERC20L(WBTC).balanceOf(address(this));
+        IMorphoL(MORPHO).flashLoan(WBTC, amount, abi.encode(chunk, rounds));
+        back = IERC20L(WBTC).balanceOf(address(this)) - before + amount;
+        return (back, _wethUni, _wethBal);
+    }
 
-        // 3. Buy WBTC back on the Balancer pool. Balancer refuses a swap above 30% of the pool's WETH.
-        (, uint256[] memory bals,) = IBalVaultL(BAL_VAULT).getPoolTokens(poolId);
-        uint256 maxIn = bals[1] * 3 / 10;
-        uint256 wethBal = wethUni < maxIn ? wethUni : maxIn;
-        uint256 wbtcStart = IERC20L(WBTC).balanceOf(address(this));
-        IERC20L(WETH).approve(BAL_VAULT, wethBal);
-        IBalVaultL(BAL_VAULT).swap(
-            IBalVaultL.SingleSwap(poolId, 0, WETH, WBTC, wethBal, ""),
-            IBalVaultL.FundManagement(address(this), false, address(this), false),
-            0,
-            block.timestamp
-        );
-        uint256 back = IERC20L(WBTC).balanceOf(address(this)) - wbtcStart;
+    function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
+        require(msg.sender == MORPHO, "not morpho");
+        (uint256 chunk, uint256 rounds) = abi.decode(data, (uint256, uint256));
+        uint256 wethUni;
+        uint256 wethBal;
+        uint256 back;
+        for (uint256 r; r < rounds; r++) {
+            // 2. Sell one chunk of WBTC on Uniswap V3 0.05% (WBTC is token0, so zeroForOne = true).
+            (, int256 a1) = IUniV3PoolL(UNI_WBTC_WETH_05).swap(address(this), true, int256(chunk), MIN_SQRT_PLUS_1, "");
+            uint256 got = uint256(-a1);
+            wethUni += got;
+            // 3. Buy WBTC back on the Balancer pool. Balancer refuses a swap above 30% of the pool's WETH.
+            (, uint256[] memory bals,) = IBalVaultL(BAL_VAULT).getPoolTokens(poolId);
+            uint256 maxIn = bals[1] * 3 / 10;
+            uint256 inAmt = got < maxIn ? got : maxIn;
+            wethBal += inAmt;
+            uint256 wbtcStart = IERC20L(WBTC).balanceOf(address(this));
+            IERC20L(WETH).approve(BAL_VAULT, inAmt);
+            IBalVaultL(BAL_VAULT).swap(
+                IBalVaultL.SingleSwap(poolId, 0, WETH, WBTC, inAmt, ""),
+                IBalVaultL.FundManagement(address(this), false, address(this), false),
+                0,
+                block.timestamp
+            );
+            back += IERC20L(WBTC).balanceOf(address(this)) - wbtcStart;
+        }
 
         // 4. Repay, or revert with every step so the test can print it.
         if (back < assets) revert Shortfall(assets, wethUni, wethBal, back, _uniPrice(), _balPrice());
