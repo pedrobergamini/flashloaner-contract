@@ -1,0 +1,125 @@
+[
+ {
+  "inputs": [
+   {
+    "internalType": "uint256",
+    "name": "borrowed",
+    "type": "uint256"
+   },
+   {
+    "internalType": "uint256[]",
+    "name": "outs",
+    "type": "uint256[]"
+   }
+  ],
+  "name": "Shortfall",
+  "type": "error"
+ },
+ {
+  "inputs": [
+   {
+    "internalType": "uint256",
+    "name": "assets",
+    "type": "uint256"
+   },
+   {
+    "internalType": "bytes",
+    "name": "data",
+    "type": "bytes"
+   }
+  ],
+  "name": "onMorphoFlashLoan",
+  "outputs": [],
+  "stateMutability": "nonpayable",
+  "type": "function"
+ },
+ {
+  "inputs": [
+   {
+    "components": [
+     {
+      "internalType": "uint8",
+      "name": "kind",
+      "type": "uint8"
+     },
+     {
+      "internalType": "address",
+      "name": "pool",
+      "type": "address"
+     },
+     {
+      "internalType": "address",
+      "name": "tokenIn",
+      "type": "address"
+     },
+     {
+      "internalType": "address",
+      "name": "tokenOut",
+      "type": "address"
+     },
+     {
+      "internalType": "bool",
+      "name": "zeroForOne",
+      "type": "bool"
+     },
+     {
+      "internalType": "int128",
+      "name": "i",
+      "type": "int128"
+     },
+     {
+      "internalType": "int128",
+      "name": "j",
+      "type": "int128"
+     }
+    ],
+    "internalType": "struct BtcLoopFlashSim.Hop[]",
+    "name": "hops",
+    "type": "tuple[]"
+   },
+   {
+    "internalType": "uint256",
+    "name": "amount",
+    "type": "uint256"
+   }
+  ],
+  "name": "run",
+  "outputs": [
+   {
+    "internalType": "uint256",
+    "name": "borrowed",
+    "type": "uint256"
+   },
+   {
+    "internalType": "uint256[]",
+    "name": "outs",
+    "type": "uint256[]"
+   }
+  ],
+  "stateMutability": "nonpayable",
+  "type": "function"
+ },
+ {
+  "inputs": [
+   {
+    "internalType": "int256",
+    "name": "d0",
+    "type": "int256"
+   },
+   {
+    "internalType": "int256",
+    "name": "d1",
+    "type": "int256"
+   },
+   {
+    "internalType": "bytes",
+    "name": "",
+    "type": "bytes"
+   }
+  ],
+  "name": "uniswapV3SwapCallback",
+  "outputs": [],
+  "stateMutability": "nonpayable",
+  "type": "function"
+ }
+]

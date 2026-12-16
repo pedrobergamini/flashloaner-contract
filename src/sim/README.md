@@ -38,3 +38,20 @@ Result at Ethereum block 26,645,491 (2026-12-16): reverts at every size. Gas not
 
 Why: DexPaprika's $42,817 is the price of Sushi's last trade, not its current price. On-chain at block
 26,645,467, 1 WETH bought 0.03074336 WBTC on Sushi V3 and 0.03074595 WBTC on Uniswap V3 0.3%: the same price.
+
+## BTC loop through Fluid LBTC/cbBTC and Uniswap V3 tBTC/WBTC (`BtcLoopFlashSim.sol`)
+
+The user picked two pools: Fluid LBTC/cbBTC `0xc8f989e9b7ece1b4d092ae4db7faf1294146bda4` and Uniswap V3 tBTC/WBTC
+`0x73a38006d23517a1d383c88929b2014f8835b38b`. Closing the loop takes two more pools: Uniswap V3 WBTC/LBTC 0.01%
+`0x0b599ebf4e05af48b56d38e2dde520570c366460` and Curve-ng tBTC/cbBTC `0xae6ee608b297305abf3eb609b81febbb8f6a0bb3`.
+Each run takes a Morpho WBTC flash loan with a 0% fee. It runs read-only via `eth_call` with a state override, on Ethereum
+at block 26,645,593 (Dec 16 2026).
+
+| Route | Borrow | WBTC back | Net WBTC | Result |
+|---|---|---|---|---|
+| WBTC>LBTC>cbBTC>tBTC>WBTC | 0.01 | 0.00999614 | -0.00000386 | revert |
+| same | 0.1 | 0.09993620 | -0.00006380 | revert |
+| same | 1 | 0.19192561 | -0.80807439 | revert (tBTC/WBTC pool out of WBTC) |
+| WBTC>tBTC>cbBTC>LBTC>WBTC | 0.01 | 0.00999526 | -0.00000474 | revert |
+
+Gas is not included. It only makes every result worse. Run it with `RPC_URL=... python3 src/sim/run_btc_loop_sim.py`.
