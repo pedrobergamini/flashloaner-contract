@@ -75,6 +75,13 @@ Or broadcast to a configured RPC:
 forge script script/DeployFlashLoaner.s.sol --rpc-url $RPC_URL --private-key $PRIVATE_KEY --broadcast
 ```
 
+## Base pool scanner
+
+`scanner/base/base_scan.py` scans every pool of WETH/USDC and six other liquid pairs on Base across
+Uniswap V3, Aerodrome (classic and Slipstream), SushiSwap V3/V2, PancakeSwap V3 and BaseSwap V3/V2
+in one read-only `eth_call`, flags thin pools and reports the widest gap net of fees, Base gas and
+price impact. See [scanner/base/README.md](scanner/base/README.md).
+
 ## Tests
 
 `test/FlashLoaner.t.sol` exercises the primary behaviors and includes fuzz cases that sweep token
