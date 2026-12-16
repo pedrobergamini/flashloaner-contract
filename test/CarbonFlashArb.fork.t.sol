@@ -4,6 +4,10 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {CarbonFlashArb} from "../src/live/CarbonFlashArb.sol";
 
+interface IPoolFee {
+    function fee() external view returns (uint24);
+}
+
 /// Mainnet-fork test. Run: forge test --match-contract CarbonFlashArbForkTest -vv
 /// Prints, for each size, how many USDT came back. "PROFIT" lines only appear if the loop makes money.
 contract CarbonFlashArbForkTest is Test {
@@ -25,6 +29,11 @@ contract CarbonFlashArbForkTest is Test {
         emit log_named_uint("fork block", block.number);
         emit log_named_uint("block time (unix; run: date -d @<this>)", block.timestamp);
         arb = new CarbonFlashArb();
+        // Fee is read live from each pool (Uniswap units: 500 = 0.05%, 100 = 0.01%, 3000 = 0.3%).
+        emit log_named_address("buy pool (WBTC/USDT)", WBTC_USDT_V3_05);
+        emit log_named_uint("buy pool fee (500 = 0.05%)", IPoolFee(WBTC_USDT_V3_05).fee());
+        emit log_named_address("swap-back pool (USDC/USDT)", USDC_USDT_V3_01);
+        emit log_named_uint("swap-back pool fee (100 = 0.01%)", IPoolFee(USDC_USDT_V3_01).fee());
     }
 
     function _params(uint256 size) internal pure returns (CarbonFlashArb.Params memory p) {
