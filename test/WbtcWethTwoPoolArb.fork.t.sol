@@ -5,7 +5,15 @@ import {Test} from "forge-std/Test.sol";
 import {WbtcWethTwoPoolArb} from "../src/live/WbtcWethTwoPoolArb.sol";
 
 interface IQuoterV2T {
-    function quoteExactInputSingle(address tokenIn, address tokenOut, uint256 amountIn, uint24 fee, uint160 limit)
+    struct Params {
+        address tokenIn;
+        address tokenOut;
+        uint256 amountIn;
+        uint24 fee;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    function quoteExactInputSingle(Params memory p)
         external
         returns (uint256 amountOut, uint160, uint32, uint256);
 }
@@ -39,7 +47,7 @@ contract WbtcWethTwoPoolArbForkTest is Test {
             else vm.createSelectFork(url, pin);
         }
         arb = new WbtcWethTwoPoolArb();
-        (usdPerWeth6,,,) = IQuoterV2T(QUOTER_V2).quoteExactInputSingle(WETH, USDC, 1e18, 500, 0);
+        (usdPerWeth6,,,) = IQuoterV2T(QUOTER_V2).quoteExactInputSingle(IQuoterV2T.Params(WETH, USDC, 1e18, 500, 0));
         emit log_named_uint("fork block", block.number);
         emit log_named_uint("block time (unix)", block.timestamp);
         emit log_named_decimal_uint("$ per WETH (Uniswap V3 USDC/WETH 0.05%)", usdPerWeth6, 6);

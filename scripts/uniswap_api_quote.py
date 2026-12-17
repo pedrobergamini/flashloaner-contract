@@ -155,14 +155,25 @@ def pool_quote(kind, info, tin, tout, amount_raw):
 
 
 USDC = TOKENS["USDC"][0]
+# native USDC per chain (Circle's official addresses)
+USDC_BY_CHAIN = {
+    1: USDC,
+    8453: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",   # Base
+    42161: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",  # Arbitrum
+    10: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",     # Optimism
+    137: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",    # Polygon
+}
 
 
 def usd_price(addr, dec, chain, swapper):
     """Dollars per 1 token, from the Uniswap API quoting the token into USDC."""
-    if addr.lower() == USDC.lower():
+    usdc = USDC_BY_CHAIN.get(chain)
+    if usdc is None:
+        return None, f"no USDC address known for chain {chain}"
+    if addr.lower() == usdc.lower():
         return 1.0, "USDC"
     amt = 10 ** dec // 100  # quote 0.01 token so the price isn't hurt by size
-    resp, err = api_quote(addr, USDC, amt, chain, swapper)
+    resp, err = api_quote(addr, usdc, amt, chain, swapper)
     if resp and api_output(resp):
         return api_output(resp) / 1e6 * 100, "Uniswap API quote to USDC"
     return None, err

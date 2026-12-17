@@ -49,7 +49,15 @@ interface IBalPoolL {
 }
 
 interface IQuoterV2L {
-    function quoteExactInputSingle(address tokenIn, address tokenOut, uint256 amountIn, uint24 fee, uint160 limit)
+    struct Params {
+        address tokenIn;
+        address tokenOut;
+        uint256 amountIn;
+        uint24 fee;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    function quoteExactInputSingle(Params memory p)
         external
         returns (uint256 amountOut, uint160, uint32, uint256);
 }
@@ -87,7 +95,7 @@ contract BalancerUniWbtcLoopForkTest is Test {
 
         poolId = IBalPoolL(BAL_POOL).getPoolId();
         (, uint256[] memory bals,) = IBalVaultL(BAL_VAULT).getPoolTokens(poolId);
-        (usdPerWeth6,,,) = IQuoterV2L(QUOTER_V2).quoteExactInputSingle(WETH, USDC, 1e18, 500, 0);
+        (usdPerWeth6,,,) = IQuoterV2L(QUOTER_V2).quoteExactInputSingle(IQuoterV2L.Params(WETH, USDC, 1e18, 500, 0));
 
         emit log_named_address("sell pool: Uniswap V3 WBTC/WETH", UNI_WBTC_WETH_05);
         emit log_named_uint("   fee (500 = 0.05%)", IUniV3PoolL(UNI_WBTC_WETH_05).fee());
