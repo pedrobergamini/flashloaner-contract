@@ -20,13 +20,13 @@ interface IQuoterV2 {
 
 /// Deploys WbtcWethSushiArb (or reuses SUSHI_CONTRACT if set) and calls go().
 ///
-/// AUTO SIZE (default): reads both pools right now and tries WBTC sizes from 0.001 WBTC up to the cap
-/// (CAP_WBTC, default 22.3 WBTC, about $1,000,000). For each size it asks:
-///   - SushiSwap: how much WETH do I get for this WBTC?  -> that is the WETH to borrow
-///   - Uniswap V3 1% (526F, its own quoter): how much WBTC do I get for that WETH?
-/// and keeps the size with the most WBTC left over. If no size makes a profit, it stops and sends nothing.
-/// FIXED SIZE: set WBTC_AMOUNT and WETH_AMOUNT to skip the search.
-/// The contract still reverts on-chain if the trade does not pay back both loans.
+/// AUTO SIZE (default): reads both pools right now and, in BOTH directions, tries WBTC sizes from
+/// 0.001 WBTC up to the cap (CAP_WBTC, default 22.3 WBTC, about $1,000,000):
+///   normal: sell the WBTC on SushiSwap -> WETH, buy WBTC back with that WETH on 526F (its own quoter)
+///   flip:   sell the WBTC on 526F -> WETH, buy WBTC back with that WETH on SushiSwap
+/// It keeps the direction and size with the most WBTC left over. If nothing makes a profit, it sends nothing.
+/// FIXED SIZE: set WBTC_AMOUNT, WETH_AMOUNT and FLIP (true/false) to skip the search.
+/// The contract still reverts on-chain if the trade does not pay back both loans. Profit is paid in WBTC.
 contract WbtcWethSushiGo is Script {
     address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
@@ -37,45 +37,62 @@ contract WbtcWethSushiGo is Script {
         address existing = vm.envOr("SUSHI_CONTRACT", address(0));
         uint256 wbtc = vm.envOr("WBTC_AMOUNT", uint256(0));
         uint256 weth = vm.envOr("WETH_AMOUNT", uint256(0));
+        bool flip = vm.envOr("FLIP", false);
 
         if (wbtc == 0) {
             uint256 cap = vm.envOr("CAP_WBTC", uint256(2_230_000_000)); // 22.3 WBTC
             int256 bestLeft;
-            for (uint256 b = 100_000; b <= cap; b = b * 11 / 10) {
-                (uint256 w, int256 left) = _try(b);
-                if (left > bestLeft) (bestLeft, wbtc, weth) = (left, b, w);
+            for (uint256 d = 0; d < 2; d++) {
+                bool f = d == 1;
+                for (uint256 b = 100_000; ; b = b * 11 / 10) {
+                    if (b > cap) b = cap;
+                    (uint256 w, int256 left) = _try(b, f);
+                    if (left > bestLeft) (bestLeft, wbtc, weth, flip) = (left, b, w, f);
+                    if (b == cap) break;
+                }
             }
-            (uint256 wc, int256 lc) = _try(cap);
-            if (lc > bestLeft) (bestLeft, wbtc, weth) = (lc, cap, wc);
-
             if (wbtc == 0) {
-                console.log("No size makes a profit right now. Nothing sent.");
+                console.log("No size makes a profit right now, either direction. Nothing sent.");
                 return;
             }
-            console.log("Best WBTC to borrow (8 decimals):", wbtc);
-            console.log("WETH to borrow (18 decimals):   ", weth);
-            console.log("WBTC left over (8 decimals):    ", uint256(bestLeft));
+            console.log(flip ? "Direction: FLIP (sell WBTC on 526F, buy on Sushi)" : "Direction: NORMAL (sell WBTC on Sushi, buy on 526F)");
+            console.log("WBTC to borrow (8 decimals): ", wbtc);
+            console.log("WETH to borrow (18 decimals):", weth);
+            console.log("WBTC profit (8 decimals):    ", uint256(bestLeft));
         }
 
         vm.startBroadcast();
         WbtcWethSushiArb arb = existing == address(0) ? new WbtcWethSushiArb() : WbtcWethSushiArb(existing);
-        arb.go(wbtc, weth, 0, 0);
+        arb.go(wbtc, weth, flip, 0);
         vm.stopBroadcast();
         console.log("contract", address(arb));
     }
 
-    /// Sell b WBTC on Sushi -> WETH w; buy WBTC with w on 526F -> got. Returns w and got - b.
-    function _try(uint256 b) internal returns (uint256 w, int256 left) {
+    /// Returns the WETH to borrow (= what selling b WBTC pays) and the WBTC left after buying back with it.
+    function _try(uint256 b, bool flip) internal returns (uint256 w, int256 left) {
         (uint112 r0, uint112 r1,) = IV2Pair(SUSHI).getReserves(); // r0 WBTC, r1 WETH
-        uint256 inFee = b * 997;
-        w = (inFee * r1) / (uint256(r0) * 1000 + inFee);
-        if (w == 0) return (0, 0);
-        try IQuoterV2(QUOTER).quoteExactInputSingle(
-            IQuoterV2.QuoteExactInputSingleParams(WETH, WBTC, w, 10_000, 0)
-        ) returns (uint256 got, uint160, uint32, uint256) {
+        if (!flip) {
+            w = _v2Out(b, r0, r1);
+            uint256 got = _quote(WETH, WBTC, w);
             left = int256(got) - int256(b);
-        } catch {
-            left = 0;
+        } else {
+            w = _quote(WBTC, WETH, b);
+            uint256 got = _v2Out(w, r1, r0);
+            left = int256(got) - int256(b);
         }
+        if (w == 0) left = 0;
+    }
+
+    function _v2Out(uint256 amtIn, uint256 rIn, uint256 rOut) internal pure returns (uint256) {
+        uint256 inFee = amtIn * 997;
+        return (inFee * rOut) / (rIn * 1000 + inFee);
+    }
+
+    function _quote(address tin, address tout, uint256 amt) internal returns (uint256 out) {
+        if (amt == 0) return 0;
+        try IQuoterV2(QUOTER).quoteExactInputSingle(IQuoterV2.QuoteExactInputSingleParams(tin, tout, amt, 10_000, 0))
+        returns (uint256 o, uint160, uint32, uint256) {
+            out = o;
+        } catch {}
     }
 }
