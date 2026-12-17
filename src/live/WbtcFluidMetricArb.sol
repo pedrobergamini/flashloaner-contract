@@ -9,8 +9,8 @@ pragma solidity 0.8.26;
 /// LOAN
 ///   Morpho 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb  Flash loan of WBTC, 0 fee. Repaid in the same transaction.
 /// POOLS (buyOnFluid = true, the default route)
-///   Metric WBTC/USDC   0x167D631C7A1CB86518A146a29b57528e53319145  SELL WBTC, get USDC   (token0 WBTC, token1 USDC)
-///   Metric cbBTC/USDC  0x4569F53B00F3250BDA1328240E8e713aFBd1F787  BUY cbBTC with USDC   (token0 cbBTC, token1 USDC)
+///   Metric WBTC/USDC   0x167d631C7a1Cb86518a146a29B57528E53319145  SELL WBTC, get USDC   (token0 WBTC, token1 USDC)
+///   Metric cbBTC/USDC  0x4569F53B00f3250BDA1328240e8e713AFbd1f787  BUY cbBTC with USDC   (token0 cbBTC, token1 USDC)
 ///   Fluid WBTC/cbBTC   0x3C0441B42195F4aD6aa9a0978E06096ea616CDa7  BUY WBTC with cbBTC   (token0 WBTC, token1 cbBTC)
 /// POOLS (buyOnFluid = false, the flip)
 ///   Fluid WBTC/cbBTC   SELL WBTC, get cbBTC -> Metric cbBTC/USDC SELL cbBTC, get USDC -> Metric WBTC/USDC BUY WBTC with USDC
@@ -61,8 +61,8 @@ contract WbtcFluidMetricArb {
     address public constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address public constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
     address public constant FLUID = 0x3C0441B42195F4aD6aa9a0978E06096ea616CDa7; // token0 WBTC, token1 cbBTC
-    address public constant METRIC_WBTC = 0x167D631C7A1CB86518A146a29b57528e53319145; // token0 WBTC, token1 USDC
-    address public constant METRIC_CBBTC = 0x4569F53B00F3250BDA1328240E8e713aFBd1F787; // token0 cbBTC, token1 USDC
+    address public constant METRIC_WBTC = 0x167d631C7a1Cb86518a146a29B57528E53319145; // token0 WBTC, token1 USDC
+    address public constant METRIC_CBBTC = 0x4569F53B00f3250BDA1328240e8e713AFbd1f787; // token0 cbBTC, token1 USDC
 
     address public immutable owner;
     address private activePool;

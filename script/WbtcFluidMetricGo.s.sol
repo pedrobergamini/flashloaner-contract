@@ -36,8 +36,8 @@ contract MetricQuoter {
 /// Other sizes: set WBTC_AMOUNT and BUY_ON_FLUID (true/false). The contract still reverts if the loan isn't repaid.
 contract WbtcFluidMetricGo is Script {
     address constant FLUID = 0x3C0441B42195F4aD6aa9a0978E06096ea616CDa7;
-    address constant METRIC_WBTC = 0x167D631C7A1CB86518A146a29b57528e53319145;
-    address constant METRIC_CBBTC = 0x4569F53B00F3250BDA1328240E8e713aFBd1F787;
+    address constant METRIC_WBTC = 0x167d631C7a1Cb86518a146a29B57528E53319145;
+    address constant METRIC_CBBTC = 0x4569F53B00f3250BDA1328240e8e713AFbd1f787;
     address constant DEAD = 0x000000000000000000000000000000000000dEaD;
     MetricQuoter mq;
 
