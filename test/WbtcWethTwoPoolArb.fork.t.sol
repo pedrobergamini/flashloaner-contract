@@ -97,6 +97,36 @@ contract WbtcWethTwoPoolArbForkTest is Test {
         }
     }
 
+    /// The default trade: go20k() = borrow ~$20,000 WBTC + ~$20,000 WETH, buy on POOL_A, sell on POOL_B.
+    /// Run just this one:  forge test --match-test test_go20k -vv
+    function test_go20k() public {
+        (uint160 sq,,,,,,) = IPoolT(arb.POOL_B()).slot0();
+        uint256 usdPerWbtc6 = ((uint256(sq) * uint256(sq) >> 96) * 1e8 / (1 << 96)) * usdPerWeth6 / 1e18;
+        emit log("go20k(): borrow 0.45 WBTC + 14.7 WETH, BUY WBTC on POOL_A, SELL WBTC on POOL_B, repay both");
+        uint256 b0 = IERC20T(WBTC).balanceOf(address(this));
+        uint256 e0 = IERC20T(WETH).balanceOf(address(this));
+        try arb.go20k() {
+            uint256 gb = IERC20T(WBTC).balanceOf(address(this)) - b0;
+            uint256 ge = IERC20T(WETH).balanceOf(address(this)) - e0;
+            emit log_named_decimal_uint("RESULT: PROFIT ($)", gb * usdPerWbtc6 / 1e8 + _usd(ge), 6);
+        } catch (bytes memory err) {
+            if (bytes4(err) != WbtcWethTwoPoolArb.NotEnough.selector) {
+                emit log("RESULT: reverted inside a swap");
+                return;
+            }
+            bytes memory a = new bytes(err.length - 4);
+            for (uint256 j; j < a.length; j++) a[j] = err[j + 4];
+            (uint256 wbB, uint256 wbH, uint256 weB, uint256 weH) = abi.decode(a, (uint256, uint256, uint256, uint256));
+            emit log_named_decimal_uint("WBTC borrowed ($)", wbB * usdPerWbtc6 / 1e8, 6);
+            emit log_named_decimal_uint("WBTC at the end ($)", wbH * usdPerWbtc6 / 1e8, 6);
+            emit log_named_decimal_uint("WETH borrowed ($)", _usd(weB), 6);
+            emit log_named_decimal_uint("WETH at the end ($)", _usd(weH), 6);
+            int256 net = (int256(wbH) - int256(wbB)) * int256(usdPerWbtc6) / 1e8
+                + (int256(weH) - int256(weB)) * int256(usdPerWeth6) / 1e18;
+            emit log_named_decimal_int("RESULT: NET P/L ($) - trade cancelled, only gas lost", net, 6);
+        }
+    }
+
     function test_onlyOwner() public {
         vm.prank(address(0xBEEF));
         vm.expectRevert(WbtcWethTwoPoolArb.NotOwner.selector);
