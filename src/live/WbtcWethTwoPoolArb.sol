@@ -53,9 +53,10 @@ contract WbtcWethTwoPoolArb {
         owner = msg.sender;
     }
 
-    /// Default route: borrow WETH, BUY WBTC on POOL_A (0x6ab3...526f), SELL it on POOL_B (0x4650...988d), repay WETH.
-    function go(uint256 wethAmount, uint256 minProfit) external {
-        run(false, true, wethAmount, minProfit);
+    /// Default route: borrow WBTC from Morpho, swap it to WETH on POOL_B (0x4650...988d),
+    /// BUY WBTC back with all that WETH on POOL_A (0x6ab3...526f), repay WBTC, keep the extra WBTC.
+    function go(uint256 wbtcAmount, uint256 minProfit) external {
+        run(true, false, wbtcAmount, minProfit);
     }
 
     function run(bool borrowWbtc, bool firstOnA, uint256 amount, uint256 minProfit) public {
