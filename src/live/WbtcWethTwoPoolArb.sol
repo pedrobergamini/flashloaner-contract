@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
-/// One transaction:
-///   1. Borrow WBTC from Morpho (no fee).
-///   2. Swap the WBTC for WETH on the pool where WBTC sells higher.
-///   3. Buy WBTC with all of that WETH on the pool where WBTC is cheaper.
-///   4. Pay Morpho back the same WBTC. Extra WBTC goes to the owner's wallet.
-/// If there is not enough WBTC to repay plus minProfit, the transaction reverts and nothing happens
+/// One transaction, borrowing BOTH tokens from Morpho (no fee):
+///   1. Borrow WBTC from Morpho.
+///   2. Inside that, borrow WETH from Morpho.
+///   3. BUY WBTC with the borrowed WETH on POOL_A (0x6ab3...526f).
+///   4. SELL the borrowed WBTC for WETH on POOL_B (0x4650...988d).
+///   5. Pay Morpho back the WETH, then the WBTC. Anything left of either token goes to the owner's wallet.
+/// If either loan cannot be repaid (plus its minProfit), the whole transaction reverts and nothing happens
 /// (the caller pays only gas). Pool swap fees come out of each swap. Not audited.
 
 interface IMorpho {
@@ -29,8 +30,8 @@ contract WbtcWethTwoPoolArb {
     address public constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599; // token0 in both pools
     address public constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2; // token1 in both pools
     address public constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
-    address public constant POOL_A = 0x6Ab3bba2F41e7eAA262fa5A1A9b3932fA161526F; // Uniswap V3 WBTC/WETH 1%
-    address public constant POOL_B = 0x4650FF4fE74407859219C8eB9Ce5cffC91C7988D; // WBTC/WETH pool
+    address public constant POOL_A = 0x6Ab3bba2F41e7eAA262fa5A1A9b3932fA161526F; // buy WBTC here
+    address public constant POOL_B = 0x4650FF4fE74407859219C8eB9Ce5cffC91C7988D; // sell WBTC here
 
     uint160 constant MIN_SQRT = 4295128740;
     uint160 constant MAX_SQRT = 1461446703485210103287273052203988822378723970341;
@@ -40,39 +41,57 @@ contract WbtcWethTwoPoolArb {
 
     error NotOwner();
     error BadCaller();
-    error NotEnough(uint256 borrowed, uint256 wbtcBack, uint256 minProfit);
+    error NotEnough(uint256 wbtcBorrowed, uint256 wbtcHave, uint256 wethBorrowed, uint256 wethHave);
 
     constructor() {
         owner = msg.sender;
     }
 
-    /// buyOnA = true : swap WBTC->WETH on POOL_B, buy WBTC on POOL_A.
-    /// buyOnA = false: swap WBTC->WETH on POOL_A, buy WBTC on POOL_B.
-    /// wbtcAmount has 8 decimals (1 WBTC = 100000000). minProfit is in WBTC too.
-    function go(bool buyOnA, uint256 wbtcAmount, uint256 minProfit) external {
+    /// wbtcAmount: WBTC to borrow and sell on POOL_B (8 decimals, 1 WBTC = 100000000).
+    /// wethAmount: WETH to borrow and spend on POOL_A (18 decimals, 1 WETH = 1000000000000000000).
+    /// minWbtcProfit / minWethProfit: least extra of each token you accept; otherwise everything reverts.
+    function go(uint256 wbtcAmount, uint256 wethAmount, uint256 minWbtcProfit, uint256 minWethProfit) external {
         if (msg.sender != owner) revert NotOwner();
-        IMorpho(MORPHO).flashLoan(WBTC, wbtcAmount, abi.encode(buyOnA, minProfit));
+        // Step 1: borrow WBTC. Morpho calls onMorphoFlashLoan with stage 1.
+        IMorpho(MORPHO).flashLoan(WBTC, wbtcAmount, abi.encode(uint8(1), wethAmount, minWbtcProfit, minWethProfit));
+        // Both loans are repaid by now. Send what is left to the owner.
         IERC20(WBTC).transfer(owner, IERC20(WBTC).balanceOf(address(this)));
+        IERC20(WETH).transfer(owner, IERC20(WETH).balanceOf(address(this)));
     }
 
     function onMorphoFlashLoan(uint256 borrowed, bytes calldata data) external {
         if (msg.sender != MORPHO) revert BadCaller();
-        (bool buyOnA, uint256 minProfit) = abi.decode(data, (bool, uint256));
-        (address buyPool, address sellPool) = buyOnA ? (POOL_A, POOL_B) : (POOL_B, POOL_A);
+        (uint8 stage, uint256 wethAmount, uint256 minWbtcProfit, uint256 minWethProfit) =
+            abi.decode(data, (uint8, uint256, uint256, uint256));
 
-        // Sell: WBTC in, WETH out.
-        activePool = sellPool;
-        IPool(sellPool).swap(address(this), true, int256(borrowed), MIN_SQRT + 1, "");
+        if (stage == 1) {
+            // We now hold the borrowed WBTC. Step 2: borrow WETH (Morpho calls back with stage 2).
+            IMorpho(MORPHO).flashLoan(WETH, wethAmount, abi.encode(uint8(2), borrowed, minWbtcProfit, minWethProfit));
+            // WETH loan is repaid by now. Repay the WBTC loan (Morpho pulls it after this returns).
+            IERC20(WBTC).approve(MORPHO, borrowed);
+            return;
+        }
 
-        // Buy: all the WETH in, WBTC out.
-        activePool = buyPool;
-        IPool(buyPool).swap(address(this), false, int256(IERC20(WETH).balanceOf(address(this))), MAX_SQRT - 1, "");
+        // Stage 2: we hold both borrowed tokens. `borrowed` is the WETH amount, `wethAmount` here is the WBTC amount.
+        uint256 wbtcBorrowed = wethAmount;
+        uint256 wethBorrowed = borrowed;
+
+        // Step 3: BUY WBTC on POOL_A with the borrowed WETH (WETH in, WBTC out).
+        activePool = POOL_A;
+        IPool(POOL_A).swap(address(this), false, int256(wethBorrowed), MAX_SQRT - 1, "");
+
+        // Step 4: SELL the borrowed WBTC on POOL_B (WBTC in, WETH out).
+        activePool = POOL_B;
+        IPool(POOL_B).swap(address(this), true, int256(wbtcBorrowed), MIN_SQRT + 1, "");
         activePool = address(0);
 
-        // Repay Morpho (it pulls the WBTC after this function returns).
-        uint256 wbtcBack = IERC20(WBTC).balanceOf(address(this));
-        if (wbtcBack < borrowed + minProfit) revert NotEnough(borrowed, wbtcBack, minProfit);
-        IERC20(WBTC).approve(MORPHO, borrowed);
+        // Step 5: both loans must be covered, or everything reverts.
+        uint256 wbtcHave = IERC20(WBTC).balanceOf(address(this));
+        uint256 wethHave = IERC20(WETH).balanceOf(address(this));
+        if (wbtcHave < wbtcBorrowed + minWbtcProfit || wethHave < wethBorrowed + minWethProfit) {
+            revert NotEnough(wbtcBorrowed, wbtcHave, wethBorrowed, wethHave);
+        }
+        IERC20(WETH).approve(MORPHO, wethBorrowed); // Morpho pulls the WETH after this returns
     }
 
     /// Both pools call this during a swap to collect what the contract owes them.

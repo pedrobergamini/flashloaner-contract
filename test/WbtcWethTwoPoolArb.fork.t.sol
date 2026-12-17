@@ -21,7 +21,7 @@ interface IPoolT {
 
 /// Mainnet-fork test at the LATEST block. Run:
 ///   forge test --match-contract WbtcWethTwoPoolArbForkTest -vv
-/// Borrow WBTC, both directions, $1K/$10K/$50K/$100K; prints the P/L in dollars.
+/// Borrows both WBTC and WETH at $1K/$10K/$20K/$50K each; prints the P/L in dollars.
 contract WbtcWethTwoPoolArbForkTest is Test {
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     address constant WBTC = 0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599;
@@ -59,35 +59,40 @@ contract WbtcWethTwoPoolArbForkTest is Test {
         return weth * usdPerWeth6 / 1e18;
     }
 
-    function test_bothWays() public {
+    /// Borrow $X of WBTC AND $X of WETH; buy WBTC on POOL_A, sell WBTC on POOL_B; repay both.
+    function test_borrowBoth() public {
         (uint160 sq,,,,,,) = IPoolT(arb.POOL_B()).slot0();
         uint256 wethPerWbtc = (uint256(sq) * uint256(sq) >> 96) * 1e8 / (1 << 96);
         uint256 usdPerWbtc6 = wethPerWbtc * usdPerWeth6 / 1e18;
-        uint256[4] memory usd = [uint256(1_000), 10_000, 50_000, 100_000];
-        for (uint256 r; r < 2; r++) {
-            bool buyOnA = r == 0;
-            for (uint256 i; i < 4; i++) {
-                uint256 amt = usd[i] * 1e6 * 1e8 / usdPerWbtc6;
-                emit log("------------------------------------------------");
-                emit log(buyOnA ? "BORROW WBTC, sell on POOL_B, buy on POOL_A" : "BORROW WBTC, sell on POOL_A, buy on POOL_B");
-                emit log_named_uint("size ($)", usd[i]);
-                uint256 before = IERC20T(WBTC).balanceOf(address(this));
-                try arb.go(buyOnA, amt, 0) {
-                    uint256 gain = IERC20T(WBTC).balanceOf(address(this)) - before;
-                    emit log_named_decimal_uint("   PROFIT (WBTC)", gain, 8);
-                    emit log_named_decimal_uint("   PROFIT ($)", gain * usdPerWbtc6 / 1e8, 6);
-                } catch (bytes memory err) {
-                    if (bytes4(err) != WbtcWethTwoPoolArb.NotEnough.selector) {
-                        emit log("   reverted inside a swap");
-                        continue;
-                    }
-                    bytes memory a = new bytes(err.length - 4);
-                    for (uint256 j; j < a.length; j++) a[j] = err[j + 4];
-                    (uint256 borrowed, uint256 back,) = abi.decode(a, (uint256, uint256, uint256));
-                    emit log_named_decimal_uint("1. WBTC borrowed", borrowed, 8);
-                    emit log_named_decimal_uint("2. WBTC back after both swaps", back, 8);
-                    emit log_named_decimal_uint("   LOSS ($)", borrowed > back ? (borrowed - back) * usdPerWbtc6 / 1e8 : 0, 6);
+        uint256[4] memory usd = [uint256(1_000), 10_000, 20_000, 50_000];
+        for (uint256 i; i < 4; i++) {
+            uint256 wbtcAmt = usd[i] * 1e6 * 1e8 / usdPerWbtc6;
+            uint256 wethAmt = usd[i] * 1e6 * 1e18 / usdPerWeth6;
+            emit log("------------------------------------------------");
+            emit log_named_uint("borrow this many $ of EACH token", usd[i]);
+            uint256 b0 = IERC20T(WBTC).balanceOf(address(this));
+            uint256 e0 = IERC20T(WETH).balanceOf(address(this));
+            try arb.go(wbtcAmt, wethAmt, 0, 0) {
+                uint256 gb = IERC20T(WBTC).balanceOf(address(this)) - b0;
+                uint256 ge = IERC20T(WETH).balanceOf(address(this)) - e0;
+                emit log_named_decimal_uint("   extra WBTC", gb, 8);
+                emit log_named_decimal_uint("   extra WETH", ge, 18);
+                emit log_named_decimal_uint("   PROFIT ($)", gb * usdPerWbtc6 / 1e8 + _usd(ge), 6);
+            } catch (bytes memory err) {
+                if (bytes4(err) != WbtcWethTwoPoolArb.NotEnough.selector) {
+                    emit log("   reverted inside a swap");
+                    continue;
                 }
+                bytes memory a = new bytes(err.length - 4);
+                for (uint256 j; j < a.length; j++) a[j] = err[j + 4];
+                (uint256 wbB, uint256 wbH, uint256 weB, uint256 weH) = abi.decode(a, (uint256, uint256, uint256, uint256));
+                emit log_named_decimal_uint("1. WBTC borrowed", wbB, 8);
+                emit log_named_decimal_uint("   WBTC on hand at the end", wbH, 8);
+                emit log_named_decimal_uint("2. WETH borrowed", weB, 18);
+                emit log_named_decimal_uint("   WETH on hand at the end", weH, 18);
+                int256 net = (int256(wbH) - int256(wbB)) * int256(usdPerWbtc6) / 1e8
+                    + (int256(weH) - int256(weB)) * int256(usdPerWeth6) / 1e18;
+                emit log_named_decimal_int("   NET P/L ($, both tokens)", net, 6);
             }
         }
     }
@@ -95,6 +100,6 @@ contract WbtcWethTwoPoolArbForkTest is Test {
     function test_onlyOwner() public {
         vm.prank(address(0xBEEF));
         vm.expectRevert(WbtcWethTwoPoolArb.NotOwner.selector);
-        arb.go(true, 1e6, 0);
+        arb.go(1e6, 1e15, 0, 0);
     }
 }
