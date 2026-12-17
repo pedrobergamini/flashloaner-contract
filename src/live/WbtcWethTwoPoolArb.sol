@@ -44,7 +44,6 @@ contract WbtcWethTwoPoolArb {
 
     error NotOwner();
     error BadCaller();
-    /// borrowed WETH, WBTC bought on the buy pool, WETH back from the sell pool, minProfit
     /// borrowed amount, amount of the other token after swap 1, borrowed token back after swap 2, minProfit
     error Shortfall(uint256 borrowed, uint256 midAmount, uint256 back, uint256 minProfit);
 
