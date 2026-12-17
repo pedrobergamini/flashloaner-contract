@@ -54,7 +54,12 @@ contract WbtcWethTwoPoolArb {
         owner = msg.sender;
     }
 
-    function run(bool borrowWbtc, bool firstOnA, uint256 amount, uint256 minProfit) external {
+    /// Default route: borrow WETH, BUY WBTC on POOL_A (0x6ab3...526f), SELL it on POOL_B (0x4650...988d), repay WETH.
+    function go(uint256 wethAmount, uint256 minProfit) external {
+        run(false, true, wethAmount, minProfit);
+    }
+
+    function run(bool borrowWbtc, bool firstOnA, uint256 amount, uint256 minProfit) public {
         if (msg.sender != owner) revert NotOwner();
         address token = borrowWbtc ? WBTC : WETH;
         IMorphoFL(MORPHO).flashLoan(token, amount, abi.encode(borrowWbtc, firstOnA, minProfit));
