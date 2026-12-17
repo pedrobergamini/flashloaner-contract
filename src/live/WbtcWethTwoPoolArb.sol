@@ -50,7 +50,16 @@ contract WbtcWethTwoPoolArb {
     /// wbtcAmount: WBTC to borrow and sell on POOL_B (8 decimals, 1 WBTC = 100000000).
     /// wethAmount: WETH to borrow and spend on POOL_A (18 decimals, 1 WETH = 1000000000000000000).
     /// minWbtcProfit / minWethProfit: least extra of each token you accept; otherwise everything reverts.
-    function go(uint256 wbtcAmount, uint256 wethAmount, uint256 minWbtcProfit, uint256 minWethProfit) external {
+    /// Default size, about $20,000 of each token (set Dec 16 2026, WBTC ~ $44,200, WETH ~ $1,360):
+    uint256 public constant DEFAULT_WBTC = 45_000_000; // 0.45 WBTC
+    uint256 public constant DEFAULT_WETH = 14.7 ether; // 14.7 WETH
+
+    /// Borrow the default ~$20,000 of WBTC and ~$20,000 of WETH and run the trade.
+    function go20k() external {
+        go(DEFAULT_WBTC, DEFAULT_WETH, 0, 0);
+    }
+
+    function go(uint256 wbtcAmount, uint256 wethAmount, uint256 minWbtcProfit, uint256 minWethProfit) public {
         if (msg.sender != owner) revert NotOwner();
         // Step 1: borrow WBTC. Morpho calls onMorphoFlashLoan with stage 1.
         IMorpho(MORPHO).flashLoan(WBTC, wbtcAmount, abi.encode(uint8(1), wethAmount, minWbtcProfit, minWethProfit));
