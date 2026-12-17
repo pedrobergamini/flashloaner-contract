@@ -12,6 +12,8 @@ Run:   pip install eth-account
        python3 scripts/arb_bot.py           (watch only, sends nothing)
        python3 scripts/arb_bot.py --live    (asks for the private key, then fires when profitable)
 Key: PRIVATE_KEY env var or typed at the prompt. It is never written to disk.
+Pair 2 (WBTC/cbBTC, Fluid vs Uniswap V4 0.005%, both directions): set CB_CONTRACT to your deployed
+WbtcCbbtcArb to let it fire; CB_SIZES_USD default 10000,100000,1000000,5000000.
 Optional env: CONTRACT, SIZES_USD (default 1000,5000,10000,20000,50000), MIN_PROFIT_USD (default 0),
               PRIORITY_GWEI (default 2), SEND_URL (default Flashbots Protect fast; reverted trades there
               are not mined, so a miss costs no gas).
@@ -34,6 +36,17 @@ SIZES_USD = [float(x) for x in (os.environ.get("SIZES_USD") or "1000,5000,10000,
 MIN_PROFIT_USD = float(os.environ.get("MIN_PROFIT_USD") or 0)
 PRIORITY_WEI = int(float(os.environ.get("PRIORITY_GWEI") or 2) * 1e9)
 GAS_FALLBACK = 450_000
+
+# Pair 2: WBTC/cbBTC, Fluid pool vs Uniswap V4 0.005%. Both directions. Contract = WbtcCbbtcArb.sol.
+CBBTC = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+WBTC = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+FLUID_POOL = "0x3c0441b42195f4ad6aa9a0978e06096ea616cda7"   # token0 WBTC, token1 cbBTC
+V4_QUOTER = "0x52f0e24d1c21c8a0cb1e5a5dd6198556bd9e1203"
+V4_POOL_ID = "0xbf8fc52a30d6500e86c681f082d3524e35fb4ceb21ded8c13c6ce3968690adc6"  # fee 0.005%, spacing 1, no hooks
+CB_CONTRACT = os.environ.get("CB_CONTRACT")  # your deployed WbtcCbbtcArb; unset = watch this pair only
+CB_SIZES_USD = [float(x) for x in (os.environ.get("CB_SIZES_USD") or "10000,100000,1000000,5000000").split(",")]
+CB_GO = "0xd81039c9"  # go(uint256,bool,uint256)
+DEAD = "0x000000000000000000000000000000000000dEaD"
 
 def post(url, method, params):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
@@ -80,6 +93,41 @@ def check(size_usd, usd_weth, weth_per_btc, block):
     left_wbtc = got_wbtc - wbtc
     return wbtc, weth, left_wbtc, left_wbtc / 1e8 * weth_per_btc * usd_weth
 
+def fluid_quote(wbtc_to_cbbtc, amt, block):
+    """Fluid's own quote: called from 0x...dEaD it reverts with FluidDexSwapResult(amountOut)."""
+    data = "0x2668dfaa" + w(1 if wbtc_to_cbbtc else 0) + w(amt) + w(0) + ad(DEAD)
+    try:
+        rpc("eth_call", [{"from": DEAD, "to": FLUID_POOL, "data": data}, block])
+    except RuntimeError as e:
+        err = e.args[0] if e.args else {}
+        d = err.get("data") if isinstance(err, dict) else None
+        if isinstance(d, dict):
+            d = d.get("data")
+        if isinstance(d, str) and d.startswith("0xb3bfda99"):
+            return int(d[10:74], 16)
+    return None
+
+def v4_quote(wbtc_to_cbbtc, amt, block):
+    data = ("0xaa9d21cb" + w(32) + ad(WBTC) + ad(CBBTC) + w(50) + w(1) + w(0)
+            + w(1 if wbtc_to_cbbtc else 0) + w(amt) + w(0x100) + w(0))
+    try:
+        return words(call(V4_QUOTER, data, block))[0]
+    except Exception:
+        return None
+
+def check_cb(size_usd, usd_btc, v4_first, block):
+    wbtc = int(size_usd / usd_btc * 1e8)
+    if v4_first:   # buy cbBTC on Uniswap V4, sell it on Fluid
+        cb = v4_quote(True, wbtc, block)
+        back = fluid_quote(False, cb, block) if cb else None
+    else:          # buy cbBTC on Fluid, sell it on Uniswap V4
+        cb = fluid_quote(True, wbtc, block)
+        back = v4_quote(False, cb, block) if cb else None
+    if not back:
+        return None
+    left = back - wbtc
+    return wbtc, left, left / 1e8 * usd_btc
+
 def main():
     live = "--live" in sys.argv
     acct = None
@@ -96,6 +144,10 @@ def main():
         print("WATCH ONLY (nothing is sent). Add --live to fire.")
     print("POOL_A", POOL_A, "Uniswap V3 1% (buy WBTC)")
     print("POOL_B", POOL_B, "0.0296% (sell WBTC)")
+    print("FLUID ", FLUID_POOL, "WBTC/cbBTC")
+    print("UNI V4", V4_POOL_ID, "WBTC/cbBTC 0.005%")
+    if not CB_CONTRACT:
+        print("CB_CONTRACT not set: WBTC/cbBTC is watched but never fired.")
     last, pending = None, None
     while True:
         try:
@@ -112,47 +164,67 @@ def main():
             usd_weth = words(call(QUOTER, "0xc6a5026a" + ad(WETH) + ad(USDC) + w(10**18) + w(500) + w(0), head))[0] / 1e6
             sq = words(call(POOL_B, "0x3850c7bd", head))[0]
             weth_per_btc = (sq / 2**96) ** 2 * 1e-10
-            gas_usd = GAS_FALLBACK * (base + PRIORITY_WEI) / 1e18 * usd_weth
+            usd_btc = weth_per_btc * usd_weth
+            stamp = time.strftime("%H:%M:%S")
+            print(f"{stamp} block {n:,}  BTC ${usd_btc:,.0f}  WETH ${usd_weth:,.0f}")
+            cands = []  # (label, contract, calldata, left_usd)
+
             best = None
             for s in SIZES_USD:
                 r = check(s, usd_weth, weth_per_btc, head)
                 if r and (best is None or r[3] > best[3]):
                     best = r
-            stamp = time.strftime("%H:%M:%S")
-            if not best:
-                print(f"{stamp} block {n:,}  pools can't fill any size")
-                continue
-            wbtc, weth, left, left_usd = best
-            net = left_usd - gas_usd
-            print(f"{stamp} block {n:,}  BTC ${weth_per_btc * usd_weth:,.0f}  best ${wbtc / 1e8 * weth_per_btc * usd_weth:,.0f} "
-                  f"trade: left ${left_usd:,.2f}, gas ${gas_usd:,.2f}, net ${net:,.2f}")
-            if left <= 0 or net <= MIN_PROFIT_USD:
-                continue
-            frm = acct.address if acct else None
-            try:
-                gas = int(rpc("eth_estimateGas", [{"from": frm or "0x6c24ca800ACB9A761887d2e6a17f261231793a2F",
-                                                   "to": CONTRACT, "data": go_data(wbtc, weth)}, head]), 16)
-            except Exception as e:
-                print(f"   contract says no: {e}")
-                continue
-            gas_usd = gas * (base + PRIORITY_WEI) / 1e18 * usd_weth
-            if left_usd - gas_usd <= MIN_PROFIT_USD:
-                continue
-            print(f"   PROFIT ${left_usd - gas_usd:,.2f} after gas: go({wbtc}, {weth}, 0, 0)")
-            if not live:
-                print("   (watch only, not sent)")
-                continue
-            tx = {"chainId": 1, "type": 2, "to": CONTRACT, "data": go_data(wbtc, weth), "value": 0,
-                  "gas": int(gas * 1.25), "maxPriorityFeePerGas": PRIORITY_WEI,
-                  "maxFeePerGas": base * 2 + PRIORITY_WEI,
-                  "nonce": int(rpc("eth_getTransactionCount", [acct.address, "pending"]), 16)}
-            st = acct.sign_transaction(tx)
-            raw = getattr(st, "raw_transaction", None) or st.rawTransaction
-            raw = raw.hex()
-            raw = raw if raw.startswith("0x") else "0x" + raw
-            h = post(SEND_URL, "eth_sendRawTransaction", [raw])
-            print(f"   SENT {h}")
-            pending = (n + 2, h)
+            if best:
+                wbtc, weth, left, left_usd = best
+                print(f"  WBTC/WETH buy 526F sell 988D  ${wbtc / 1e8 * usd_btc:,.0f}: left ${left_usd:,.2f}")
+                cands.append((f"WBTC/WETH go({wbtc}, {weth}, 0, 0)", CONTRACT, go_data(wbtc, weth), left_usd))
+            else:
+                print("  WBTC/WETH: pools can't fill any size")
+
+            for v4_first, name in ((False, "buy Fluid, sell Uni V4"), (True, "buy Uni V4, sell Fluid")):
+                best = None
+                for s in CB_SIZES_USD:
+                    r = check_cb(s, usd_btc, v4_first, head)
+                    if r and (best is None or r[2] > best[2]):
+                        best = r
+                if not best:
+                    print(f"  WBTC/cbBTC {name}: no quote")
+                    continue
+                wbtc, left, left_usd = best
+                print(f"  WBTC/cbBTC {name}  ${wbtc / 1e8 * usd_btc:,.0f}: left ${left_usd:,.2f}")
+                if CB_CONTRACT:
+                    cands.append((f"WBTC/cbBTC {name} go({wbtc}, {str(v4_first).lower()}, 0)", CB_CONTRACT,
+                                  CB_GO + w(wbtc) + w(1 if v4_first else 0) + w(0), left_usd))
+
+            gas_guess = GAS_FALLBACK * (base + PRIORITY_WEI) / 1e18 * usd_weth
+            cands = [c for c in cands if c[3] - gas_guess > MIN_PROFIT_USD]
+            cands.sort(key=lambda c: -c[3])
+            for label, to, data, left_usd in cands:
+                frm = acct.address if acct else "0x6c24ca800ACB9A761887d2e6a17f261231793a2F"
+                try:
+                    gas = int(rpc("eth_estimateGas", [{"from": frm, "to": to, "data": data}, head]), 16)
+                except Exception as e:
+                    print(f"   {label}: contract says no: {e}")
+                    continue
+                gas_usd = gas * (base + PRIORITY_WEI) / 1e18 * usd_weth
+                if left_usd - gas_usd <= MIN_PROFIT_USD:
+                    continue
+                print(f"   PROFIT ${left_usd - gas_usd:,.2f} after gas: {label}")
+                if not live:
+                    print("   (watch only, not sent)")
+                    break
+                tx = {"chainId": 1, "type": 2, "to": to, "data": data, "value": 0,
+                      "gas": int(gas * 1.25), "maxPriorityFeePerGas": PRIORITY_WEI,
+                      "maxFeePerGas": base * 2 + PRIORITY_WEI,
+                      "nonce": int(rpc("eth_getTransactionCount", [acct.address, "pending"]), 16)}
+                st = acct.sign_transaction(tx)
+                raw = getattr(st, "raw_transaction", None) or st.rawTransaction
+                raw = raw.hex()
+                raw = raw if raw.startswith("0x") else "0x" + raw
+                h = post(SEND_URL, "eth_sendRawTransaction", [raw])
+                print(f"   SENT {h}")
+                pending = (n + 2, h)
+                break
         except KeyboardInterrupt:
             return
         except Exception as e:
