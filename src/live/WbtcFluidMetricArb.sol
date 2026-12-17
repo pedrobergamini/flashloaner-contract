@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
+/// ===================== EVERY ADDRESS THIS CONTRACT USES (Ethereum mainnet) =====================
+/// TOKENS
+///   WBTC   0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599  Wrapped BTC, 8 decimals. Borrowed, sold, bought back, profit paid in it.
+///   cbBTC  0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf  Coinbase BTC, 8 decimals. The middle token: bought on one pool, sold on the other.
+///   USDC   0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48  USD Coin, 6 decimals. The middle token between the two Metric pools.
+/// LOAN
+///   Morpho 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb  Flash loan of WBTC, 0 fee. Repaid in the same transaction.
+/// POOLS (buyOnFluid = true, the default route)
+///   Metric WBTC/USDC   0x167D631C7A1CB86518A146a29b57528e53319145  SELL WBTC, get USDC   (token0 WBTC, token1 USDC)
+///   Metric cbBTC/USDC  0x4569F53B00F3250BDA1328240E8e713aFBd1F787  BUY cbBTC with USDC   (token0 cbBTC, token1 USDC)
+///   Fluid WBTC/cbBTC   0x3C0441B42195F4aD6aa9a0978E06096ea616CDa7  BUY WBTC with cbBTC   (token0 WBTC, token1 cbBTC)
+/// POOLS (buyOnFluid = false, the flip)
+///   Fluid WBTC/cbBTC   SELL WBTC, get cbBTC -> Metric cbBTC/USDC SELL cbBTC, get USDC -> Metric WBTC/USDC BUY WBTC with USDC
+/// =================================================================================================
+
 /// Borrow WBTC from Morpho (no fee) and run a three-pool loop, one transaction:
 ///   buyOnFluid = true  (buy Fluid's WBTC):
 ///     1. SELL WBTC for USDC on Metric WBTC/USDC   0x167d631c7a1cb86518a146a29b57528e53319145
