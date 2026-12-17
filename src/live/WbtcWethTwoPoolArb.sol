@@ -5,8 +5,10 @@ pragma solidity 0.8.26;
 ///   POOL_A = 0x6ab3bba2f41e7eaa262fa5a1a9b3932fa161526f  (Uniswap V3 WBTC/WETH 1%)
 ///   POOL_B = 0x4650ff4fe74407859219c8eb9ce5cffc91c7988d  (V3-style CL WBTC/WETH, fee 0.0296%)
 /// Morpho Blue lends at 0 fee. run(borrowWbtc, firstOnA, amount, minProfit):
-///   borrowWbtc = true : borrow WBTC, SELL it for WETH on the first pool (the one where WBTC is priced
-///                       higher), BUY WBTC back with all that WETH on the other pool, repay WBTC.
+///   borrowWbtc = true : borrow WBTC, swap it to WETH on the first pool, BUY WBTC back with all that
+///                       WETH on the other pool, repay the same amount of WBTC (Morpho charges no fee).
+///   Fees: each pool takes its swap fee out of the tokens going into that swap, inside the swap itself.
+///   Gas is paid in ETH by the wallet that calls go()/run(), not from the loan. Nothing extra is owed to Morpho.
 ///   borrowWbtc = false: borrow WETH, BUY WBTC on the first pool (cheaper one), SELL it on the other, repay WETH.
 ///   firstOnA = true means the first swap is on POOL_A, false means on POOL_B.
 /// If the borrowed token that comes back is less than borrowed + minProfit, the whole transaction
