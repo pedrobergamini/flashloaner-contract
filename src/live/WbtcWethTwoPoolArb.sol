@@ -4,10 +4,12 @@ pragma solidity 0.8.26;
 /// Borrow -> buy -> sell -> repay, in ONE transaction, between exactly two WBTC/WETH pools:
 ///   POOL_A = 0x6ab3bba2f41e7eaa262fa5a1a9b3932fa161526f  (Uniswap V3 WBTC/WETH 1%)
 ///   POOL_B = 0x4650ff4fe74407859219c8eb9ce5cffc91c7988d  (V3-style CL WBTC/WETH, fee 0.0296%)
-/// Morpho Blue lends WETH at 0 fee. run(buyOnA, wethAmount, minProfit):
-///   buyOnA = true : buy WBTC on POOL_A with the WETH, sell that WBTC on POOL_B for WETH
-///   buyOnA = false: buy WBTC on POOL_B, sell it on POOL_A
-/// If the WETH that comes back is less than borrowed + minProfit, the whole transaction
+/// Morpho Blue lends at 0 fee. run(borrowWbtc, firstOnA, amount, minProfit):
+///   borrowWbtc = true : borrow WBTC, SELL it for WETH on the first pool (the one where WBTC is priced
+///                       higher), BUY WBTC back with all that WETH on the other pool, repay WBTC.
+///   borrowWbtc = false: borrow WETH, BUY WBTC on the first pool (cheaper one), SELL it on the other, repay WETH.
+///   firstOnA = true means the first swap is on POOL_A, false means on POOL_B.
+/// If the borrowed token that comes back is less than borrowed + minProfit, the whole transaction
 /// reverts with Shortfall(...) and nothing changes (you pay only gas). Profit goes to the owner.
 /// Only the owner can call run(). Not audited. Deploying it is the user's own decision.
 
@@ -43,42 +45,46 @@ contract WbtcWethTwoPoolArb {
     error NotOwner();
     error BadCaller();
     /// borrowed WETH, WBTC bought on the buy pool, WETH back from the sell pool, minProfit
-    error Shortfall(uint256 borrowed, uint256 wbtcBought, uint256 wethBack, uint256 minProfit);
+    /// borrowed amount, amount of the other token after swap 1, borrowed token back after swap 2, minProfit
+    error Shortfall(uint256 borrowed, uint256 midAmount, uint256 back, uint256 minProfit);
 
-    event Profit(bool buyOnA, uint256 borrowed, uint256 wbtcBought, uint256 wethBack, uint256 profit);
+    event Profit(bool borrowWbtc, bool firstOnA, uint256 borrowed, uint256 back, uint256 profit);
 
     constructor() {
         owner = msg.sender;
     }
 
-    function run(bool buyOnA, uint256 wethAmount, uint256 minProfit) external {
+    function run(bool borrowWbtc, bool firstOnA, uint256 amount, uint256 minProfit) external {
         if (msg.sender != owner) revert NotOwner();
-        IMorphoFL(MORPHO).flashLoan(WETH, wethAmount, abi.encode(buyOnA, minProfit));
-        uint256 bal = IERC20S(WETH).balanceOf(address(this));
-        if (bal > 0) IERC20S(WETH).transfer(owner, bal);
+        address token = borrowWbtc ? WBTC : WETH;
+        IMorphoFL(MORPHO).flashLoan(token, amount, abi.encode(borrowWbtc, firstOnA, minProfit));
+        uint256 bal = IERC20S(token).balanceOf(address(this));
+        if (bal > 0) IERC20S(token).transfer(owner, bal);
     }
 
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
         if (msg.sender != MORPHO) revert BadCaller();
-        (bool buyOnA, uint256 minProfit) = abi.decode(data, (bool, uint256));
-        (address buyPool, address sellPool) = buyOnA ? (POOL_A, POOL_B) : (POOL_B, POOL_A);
+        (bool borrowWbtc, bool firstOnA, uint256 minProfit) = abi.decode(data, (bool, bool, uint256));
+        (address first, address second) = firstOnA ? (POOL_A, POOL_B) : (POOL_B, POOL_A);
+        (address token, address other) = borrowWbtc ? (WBTC, WETH) : (WETH, WBTC);
+        // WBTC is token0 and WETH is token1 in both pools, so selling WBTC is zeroForOne = true.
+        bool zf1 = borrowWbtc;
 
-        // Buy: WETH (token1) in, WBTC (token0) out -> zeroForOne = false.
-        activePool = buyPool;
-        (int256 a0,) = IV3PoolS(buyPool).swap(address(this), false, int256(assets), MAX_SQRT - 1, "");
-        uint256 wbtc = uint256(-a0);
+        // Swap 1: the borrowed token in, the other token out (pools may fill only part at their price limit;
+        // whatever is not used stays here and still counts toward repayment).
+        activePool = first;
+        IV3PoolS(first).swap(address(this), zf1, int256(assets), zf1 ? MIN_SQRT + 1 : MAX_SQRT - 1, "");
+        uint256 mid = IERC20S(other).balanceOf(address(this));
 
-        // Sell: WBTC (token0) in, WETH (token1) out -> zeroForOne = true.
-        activePool = sellPool;
-        (, int256 a1) = IV3PoolS(sellPool).swap(address(this), true, int256(wbtc), MIN_SQRT + 1, "");
-        uint256 back = uint256(-a1);
+        // Swap 2: all of the other token back into the borrowed token, on the other pool.
+        activePool = second;
+        IV3PoolS(second).swap(address(this), !zf1, int256(mid), !zf1 ? MIN_SQRT + 1 : MAX_SQRT - 1, "");
         activePool = address(0);
 
-        // Any WETH the buy pool did not take (partial fill) is still here and counts toward repayment.
-        uint256 have = IERC20S(WETH).balanceOf(address(this));
-        if (have < assets + minProfit) revert Shortfall(assets, wbtc, back, minProfit);
-        IERC20S(WETH).approve(MORPHO, assets);
-        emit Profit(buyOnA, assets, wbtc, back, have - assets);
+        uint256 have = IERC20S(token).balanceOf(address(this));
+        if (have < assets + minProfit) revert Shortfall(assets, mid, have, minProfit);
+        IERC20S(token).approve(MORPHO, assets);
+        emit Profit(borrowWbtc, firstOnA, assets, have, have - assets);
     }
 
     function uniswapV3SwapCallback(int256 a0, int256 a1, bytes calldata) external {

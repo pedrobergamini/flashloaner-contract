@@ -17,7 +17,7 @@ interface IPoolT {
 
 /// Mainnet-fork test at the LATEST block. Run:
 ///   forge test --match-contract WbtcWethTwoPoolArbForkTest -vv
-/// For $1K/$10K/$50K/$100K of borrowed WETH, both directions, prints each step in dollars.
+/// Borrow WBTC or WETH, both directions, $1K/$10K/$50K/$100K; prints each step and the P/L in dollars.
 contract WbtcWethTwoPoolArbForkTest is Test {
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
@@ -54,32 +54,44 @@ contract WbtcWethTwoPoolArbForkTest is Test {
         return weth * usdPerWeth6 / 1e18;
     }
 
-    function test_bothDirections() public {
+    function test_allRoutes() public {
+        (uint160 sq,,,,,,) = IPoolT(arb.POOL_B()).slot0();
+        uint256 wethPerWbtc = (uint256(sq) * uint256(sq) >> 96) * 1e8 / (1 << 96);
+        uint256 usdPerWbtc6 = wethPerWbtc * usdPerWeth6 / 1e18;
         uint256[4] memory usd = [uint256(1_000), 10_000, 50_000, 100_000];
-        for (uint256 d; d < 2; d++) {
-            bool buyOnA = d == 0;
+        for (uint256 r; r < 4; r++) {
+            bool borrowWbtc = r < 2;
+            bool firstOnA = r % 2 == 0;
             for (uint256 i; i < 4; i++) {
-                uint256 weth = usd[i] * 1e6 * 1e18 / usdPerWeth6;
+                uint256 amt = borrowWbtc ? usd[i] * 1e6 * 1e8 / usdPerWbtc6 : usd[i] * 1e6 * 1e18 / usdPerWeth6;
                 emit log("------------------------------------------------");
-                emit log(buyOnA ? "BUY WBTC on POOL_A (Uni 1%), SELL on POOL_B" : "BUY WBTC on POOL_B, SELL on POOL_A (Uni 1%)");
-                try arb.run(buyOnA, weth, 0) {
-                    emit log_named_decimal_uint("1. WETH borrowed ($)", _usd(weth), 6);
+                if (borrowWbtc) {
+                    emit log(firstOnA ? "BORROW WBTC, sell on POOL_A (Uni 1%), buy back on POOL_B" : "BORROW WBTC, sell on POOL_B, buy back on POOL_A (Uni 1%)");
+                } else {
+                    emit log(firstOnA ? "BORROW WETH, buy WBTC on POOL_A (Uni 1%), sell on POOL_B" : "BORROW WETH, buy WBTC on POOL_B, sell on POOL_A (Uni 1%)");
+                }
+                emit log_named_uint("size ($)", usd[i]);
+                try arb.run(borrowWbtc, firstOnA, amt, 0) {
                     emit log("   PROFIT: see the Profit event in the -vvvv trace");
                 } catch (bytes memory err) {
                     if (bytes4(err) != WbtcWethTwoPoolArb.Shortfall.selector) {
-                        emit log_named_decimal_uint("1. WETH borrowed ($)", _usd(weth), 6);
                         emit log("   reverted inside a swap");
                         continue;
                     }
                     bytes memory a = new bytes(err.length - 4);
                     for (uint256 j; j < a.length; j++) a[j] = err[j + 4];
-                    (uint256 borrowed, uint256 wbtc, uint256 back,) = abi.decode(a, (uint256, uint256, uint256, uint256));
-                    emit log_named_decimal_uint("1. WETH borrowed ($)", _usd(borrowed), 6);
-                    emit log_named_decimal_uint("2. WBTC bought", wbtc, 8);
-                    emit log_named_decimal_uint("   buy price ($ per WBTC)", wbtc == 0 ? 0 : _usd(borrowed) * 1e8 / wbtc, 6);
-                    emit log_named_decimal_uint("3. WETH back from selling it ($)", _usd(back), 6);
-                    emit log_named_decimal_uint("   sell price ($ per WBTC)", wbtc == 0 ? 0 : _usd(back) * 1e8 / wbtc, 6);
-                    emit log_named_decimal_uint("   LOSS ($)", borrowed > back ? _usd(borrowed - back) : 0, 6);
+                    (uint256 borrowed, uint256 mid, uint256 back,) = abi.decode(a, (uint256, uint256, uint256, uint256));
+                    if (borrowWbtc) {
+                        emit log_named_decimal_uint("1. WBTC borrowed", borrowed, 8);
+                        emit log_named_decimal_uint("2. WETH after swap 1", mid, 18);
+                        emit log_named_decimal_uint("3. WBTC after swap 2", back, 8);
+                        emit log_named_decimal_uint("   LOSS ($)", borrowed > back ? (borrowed - back) * usdPerWbtc6 / 1e8 : 0, 6);
+                    } else {
+                        emit log_named_decimal_uint("1. WETH borrowed", borrowed, 18);
+                        emit log_named_decimal_uint("2. WBTC after swap 1", mid, 8);
+                        emit log_named_decimal_uint("3. WETH after swap 2", back, 18);
+                        emit log_named_decimal_uint("   LOSS ($)", borrowed > back ? _usd(borrowed - back) : 0, 6);
+                    }
                 }
             }
         }
@@ -88,6 +100,6 @@ contract WbtcWethTwoPoolArbForkTest is Test {
     function test_onlyOwner() public {
         vm.prank(address(0xBEEF));
         vm.expectRevert(WbtcWethTwoPoolArb.NotOwner.selector);
-        arb.run(true, 1e18, 0);
+        arb.run(true, true, 1e6, 0);
     }
 }
