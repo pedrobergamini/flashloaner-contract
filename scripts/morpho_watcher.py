@@ -67,6 +67,9 @@ AUTO_EXECUTE = (os.environ.get("AUTO_EXECUTE") or "").lower() == "true"
 MIN_PROFIT_PCT = float(os.environ.get("MIN_PROFIT_PCT") or 0.3)
 DAILY_LOSS_CAP_USD = float(os.environ.get("DAILY_LOSS_CAP_USD") or 500)
 PRIORITY_WEI = int(float(os.environ.get("PRIORITY_GWEI") or 1) * 1e9)
+# Builder tip: this share of the expected net profit is added to the priority fee, so the block builder
+# picks our tx first. Cut back if needed so what is left still meets the MIN_PROFIT_PCT rule.
+TIP_SHARE = float(os.environ.get("TIP_SHARE") or 0.5)
 POLL = float(os.environ.get("POLL_SECONDS") or 1)
 PENDING_BLOCKS = int(os.environ.get("PENDING_BLOCKS") or 25)
 
@@ -484,16 +487,22 @@ def main():
             if 100 * real_net / loan_eth < MIN_PROFIT_PCT:
                 log(f"with real gas {gas_limit} net is {real_net:+.6f} ETH, below {MIN_PROFIT_PCT}%; skipping")
                 continue
-            minp = min_profit(real_gas_eth)
+            rule_eth = loan_eth * MIN_PROFIT_PCT / 100
+            tip_eth = max(0.0, min(TIP_SHARE * real_net, real_net - rule_eth))
+            prio = PRIORITY_WEI + int(tip_eth * 1e18 / gas_limit)
+            log(f"tip {tip_eth:.6f} ETH (${tip_eth * usd:.2f}) = priority {prio / 1e9:.3f} gwei; "
+                f"we keep {real_net - tip_eth:+.6f} ETH (${(real_net - tip_eth) * usd:+.2f})")
+            # minProfit now also covers the tip, so the contract reverts if the trade can't pay it.
+            minp = min_profit(real_gas_eth + tip_eth)
             data = j.build_go(minp)
             nonce = int(rpc("eth_getTransactionCount", [sender, "pending"]), 16)
             tx = {"chainId": chain_id, "nonce": nonce, "to": j.contract, "data": data, "value": 0,
-                  "gas": gas_limit, "maxFeePerGas": base_fee * 2 + PRIORITY_WEI,
-                  "maxPriorityFeePerGas": PRIORITY_WEI, "type": 2}
+                  "gas": gas_limit, "maxFeePerGas": base_fee * 2 + prio,
+                  "maxPriorityFeePerGas": prio, "type": 2}
             signed = acct.sign_transaction(tx)
             raw = "0x" + bytes(signed.raw_transaction).hex()
             h = rpc("eth_sendRawTransaction", [raw], url=SEND_RPC_URL)
-            pending = (h, gas_price, usd, j.pair, bn)
+            pending = (h, base_fee + prio, usd, j.pair, bn)
             log(f"SENT {h}  go() on {j.contract}  minProfit {minp}")
         except KeyboardInterrupt:
             raise
