@@ -104,6 +104,8 @@ contract WeethFluidEkuboArb {
     function onMorphoFlashLoan(uint256 borrowed, bytes calldata data) external {
         if (msg.sender != MORPHO) revert BadCaller();
         (bool fluidFirst, uint256 minProfit, bool quoteOnly) = abi.decode(data, (bool, uint256, bool));
+        // Funds already sitting in the contract do not count toward this trade's result.
+        uint256 pre = IWETH(WETH).balanceOf(address(this)) + address(this).balance - borrowed;
 
         // 1. WETH -> ETH
         IWETH(WETH).withdraw(borrowed);
@@ -123,7 +125,7 @@ contract WeethFluidEkuboArb {
 
         // 4. All ETH back to WETH, check profit, let Morpho pull the loan back.
         if (address(this).balance > 0) IWETH(WETH).deposit{value: address(this).balance}();
-        uint256 back = IWETH(WETH).balanceOf(address(this));
+        uint256 back = IWETH(WETH).balanceOf(address(this)) - pre;
         if (quoteOnly) revert Quote(borrowed, back);
         if (back < borrowed + minProfit) revert Shortfall(borrowed, back);
         IWETH(WETH).approve(MORPHO, borrowed);
