@@ -93,23 +93,72 @@ fn today() -> u64 {
 }
 
 // ---------------------------------------------------------------- JSON-RPC
+/// Node URLs carry API keys in their path: keep only scheme://host in anything we log
+fn hide(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')').unwrap_or(tail.len());
+        let url = &tail[..end];
+        match url.find('/') {
+            Some(j) if j + 1 < url.len() => {
+                out.push_str(&url[..j]);
+                out.push_str("/<hidden>");
+            }
+            _ => out.push_str(url),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
 struct Rpc {
     url: String,
     agent: ureq::Agent,
     id: AtomicU64,
+    /// requests per second allowed by the node plan (RPC_RPS, 0 = no limit); next free send time
+    rps: f64,
+    next: Mutex<Instant>,
 }
 impl Rpc {
     fn new(url: &str) -> Self {
-        Rpc { url: url.into(), agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build(), id: AtomicU64::new(0) }
+        Rpc {
+            url: url.into(),
+            agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build(),
+            id: AtomicU64::new(0),
+            rps: envf("RPC_RPS", 0.0),
+            next: Mutex::new(Instant::now()),
+        }
+    }
+    /// Wait until `n` more requests fit under RPC_RPS (a batch of n calls counts as n)
+    fn pace(&self, n: usize) {
+        if self.rps <= 0.0 {
+            return;
+        }
+        let start = {
+            let mut g = self.next.lock().unwrap();
+            let start = (*g).max(Instant::now());
+            *g = start + Duration::from_secs_f64(n as f64 / self.rps);
+            start
+        };
+        let now = Instant::now();
+        if start > now {
+            thread::sleep(start - now);
+        }
     }
     fn post(&self, url: &str, body: &Value) -> Result<Value, String> {
+        if url == self.url {
+            self.pace(body.as_array().map_or(1, |a| a.len()));
+        }
         self.agent
             .post(url)
             .set("user-agent", "arbrun")
             .send_json(body.clone())
-            .map_err(|e| e.to_string())?
+            .map_err(|e| hide(&e.to_string()))?
             .into_json()
-            .map_err(|e| e.to_string())
+            .map_err(|e| hide(&e.to_string()))
     }
     fn call_at(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
         let id = self.id.fetch_add(1, Ordering::Relaxed);
@@ -133,7 +182,12 @@ impl Rpc {
                 ids.push(id);
                 reqs.push(json!({"jsonrpc":"2.0","id":id,"method":m,"params":p}));
             }
-            let resp = self.post(&self.url, &Value::Array(reqs))?;
+            let body = Value::Array(reqs);
+            // one retry: public nodes drop the odd request
+            let resp = self.post(&self.url, &body).or_else(|_| {
+                thread::sleep(Duration::from_millis(1000));
+                self.post(&self.url, &body)
+            })?;
             let by_id: HashMap<u64, Value> = resp
                 .as_array()
                 .cloned()
@@ -389,7 +443,8 @@ impl Job {
             Go::Go3 { amt, flag } => format!("0x{}{}{}{}", s.go3, w(*amt), w(*flag as u128), w(minp)),
             Go::V3 { a, b, tok, amt } => format!("0x{}{}{}{}{}{}", s.v3_go, wa(a), wa(b), wa(tok), w(*amt), w(minp)),
             Go::Multi { loan, other, amt, x, y } => {
-                format!("0x{}{}", s.m_go, multi_args(loan, other, *amt, x, y, Some((loan, minp))))
+                let legs = [Leg { v: x, tin: loan, tout: other, amount_in: *amt }, Leg { v: y, tin: other, tout: loan, amount_in: 0 }];
+                format!("0x{}{}", s.m_go, multi_args(loan, *amt, &legs, Some((loan, minp))))
             }
         }
     }
@@ -462,9 +517,8 @@ struct Multi {
     /// token -> (symbol, decimals)
     tokens: HashMap<String, (String, i32)>,
     pairs: Vec<MultiPair>,
-    /// token -> (Uni V3 pool with WETH used to price it, token is token0)
-    price_pool: HashMap<String, (String, bool)>,
-    sizes_eth: Vec<f64>,
+    /// token -> (Uni V3 pool used to price it, token is token0, priced against USDC instead of WETH)
+    price_pool: HashMap<String, (String, bool, bool)>,
 }
 fn sym(t: &str) -> String {
     match t {
@@ -508,14 +562,21 @@ fn decode_mquote(body: &str) -> Option<Vec<(String, i128)>> {
     }
     (0..n).map(|i| Some((format!("0x{}", &word(off_t + 1 + i)?[24..]), word_i128(word(off_d + 1 + i)?)?))).collect()
 }
+/// One MultiTokenArb swap step
+struct Leg<'a> {
+    v: &'a Venue,
+    tin: &'a str,
+    tout: &'a str,
+    /// exact amount to sell; 0 = the whole balance of tin
+    amount_in: u128,
+}
 /// ABI arguments for quote(Loan[], Step[]) or, with Some((profitToken, minProfit)), go(Loan[], Step[], address, uint256)
-fn multi_args(loan: &str, other: &str, amt: u128, x: &Venue, y: &Venue, go: Option<(&str, u128)>) -> String {
+fn multi_args(loan: &str, amt: u128, legs: &[Leg], go: Option<(&str, u128)>) -> String {
     let loans = format!("{}{}{}", w(1), w(amt), wa(loan));
-    let step = |v: &Venue, tin: &str, tout: &str, amount_in: u128| {
-        format!("{}{}{}{}{}{}{}{}", w(amount_in), v.config, w(v.dex as u128), w(0), w(v.native as u128), wa(&v.pool), wa(tin), wa(tout))
-    };
-    // step 1 sells exactly the loan; step 2 sells the whole balance of `other` (amountIn 0) back
-    let steps = format!("{}{}{}", w(2), step(x, loan, other, amt), step(y, other, loan, 0));
+    let mut steps = w(legs.len() as u128);
+    for l in legs {
+        steps.push_str(&format!("{}{}{}{}{}{}{}{}", w(l.amount_in), l.v.config, w(l.v.dex as u128), w(0), w(l.v.native as u128), wa(&l.v.pool), wa(l.tin), wa(l.tout)));
+    }
     let head_words = if go.is_some() { 4 } else { 2 };
     let off1 = 32 * head_words as u128;
     let off2 = off1 + loans.len() as u128 / 2;
@@ -524,12 +585,48 @@ fn multi_args(loan: &str, other: &str, amt: u128, x: &Venue, y: &Venue, go: Opti
         None => format!("{}{}{}{}", w(off1), w(off2), loans, steps),
     }
 }
-/// Finds every live pool for every token pair: Uni V3 / Sushi V3 / Pancake V3 (all fee tiers),
-/// Uni V2 / Sushi V2, plus anything listed in MULTI_POOLS_FILE (Uni V4, Ekubo, Fluid, Curve, Balancer).
+/// Pools come from MULTI_POOLS_FILE (written by pools_dump.py with the tested scripts/alldex.py finder:
+/// Uni V2/V3/V4, Sushi V2/V3, Pancake V2/V3, Curve, Fluid, Ekubo, listed Balancer pools). Without the
+/// file, the built-in finder covers Uni/Sushi/Pancake V3 (all fee tiers) and Uni/Sushi V2.
 fn find_multi(rpc: &Rpc, s: &Sels) -> Result<Multi, String> {
-    let toks: Vec<String> = match env::var("MULTI_TOKENS") {
-        Ok(v) if !v.trim().is_empty() => v.split(',').map(|t| t.trim().to_lowercase()).filter(|t| t.len() == 42).collect(),
-        _ => DEFAULT_MULTI_TOKENS.iter().map(|t| t.to_string()).collect(),
+    let mut pairs: Vec<MultiPair> = Vec::new();
+    let toks: Vec<String> = match env::var("MULTI_POOLS_FILE") {
+        Ok(p) if !p.trim().is_empty() => {
+            let txt = std::fs::read_to_string(p.trim()).map_err(|e| format!("MULTI_POOLS_FILE {p}: {e}"))?;
+            let list: Vec<Value> = serde_json::from_str(&txt).map_err(|e| format!("MULTI_POOLS_FILE {p}: {e}"))?;
+            for e in &list {
+                let (a, b) = (e["a"].as_str().unwrap_or("").to_lowercase(), e["b"].as_str().unwrap_or("").to_lowercase());
+                let dex = e["dex"].as_u64().unwrap_or(99);
+                if a.len() != 42 || b.len() != 42 || dex > 6 {
+                    log(&format!("Multi: skipped bad pool entry {e}"));
+                    continue;
+                }
+                let v = Venue {
+                    name: e["name"].as_str().unwrap_or("pool").into(),
+                    dex: dex as u8,
+                    pool: e["pool"].as_str().unwrap_or("0x0000000000000000000000000000000000000000").to_lowercase(),
+                    config: format!("{:0>64}", strip(e["config"].as_str().unwrap_or("0")).to_lowercase()),
+                    native: e["native"].as_bool().unwrap_or(false),
+                };
+                match pairs.iter_mut().find(|p| (p.a == a && p.b == b) || (p.a == b && p.b == a)) {
+                    Some(p) => p.venues.push(v),
+                    None => pairs.push(MultiPair { a, b, venues: vec![v] }),
+                }
+            }
+            log(&format!("Multi: {} pools for {} pairs from {}", list.len(), pairs.len(), p.trim()));
+            let mut t: Vec<String> = pairs.iter().flat_map(|p| [p.a.clone(), p.b.clone()]).collect();
+            let mut seen = HashSet::new();
+            t.retain(|x| seen.insert(x.clone()));
+            t
+        }
+        _ => {
+            let t: Vec<String> = match env::var("MULTI_TOKENS") {
+                Ok(v) if !v.trim().is_empty() => v.split(',').map(|t| t.trim().to_lowercase()).filter(|t| t.len() == 42).collect(),
+                _ => DEFAULT_MULTI_TOKENS.iter().map(|t| t.to_string()).collect(),
+            };
+            pairs = discover_v2v3(rpc, s, &t)?;
+            t
+        }
     };
     let decs = rpc.batch(toks.iter().map(|t| ("eth_call", json!([{"to": t, "data": format!("0x{}", s.decimals)}, "latest"]))).collect())?;
     let mut tokens = HashMap::new();
@@ -541,18 +638,18 @@ fn find_multi(rpc: &Rpc, s: &Sels) -> Result<Multi, String> {
             None => log(&format!("Multi: {t} has no decimals(), dropped")),
         }
     }
-    let extra: Vec<Value> = match env::var("MULTI_POOLS_FILE") {
-        Ok(p) if !p.is_empty() => {
-            let txt = std::fs::read_to_string(&p).map_err(|e| format!("MULTI_POOLS_FILE {p}: {e}"))?;
-            serde_json::from_str(&txt).map_err(|e| format!("MULTI_POOLS_FILE {p}: {e}"))?
-        }
-        _ => vec![],
-    };
+    pairs.retain(|p| p.venues.len() >= 2 && tokens.contains_key(&p.a) && tokens.contains_key(&p.b));
+    for p in &pairs {
+        log(&format!("Multi {}/{}: {} pools: {}", tokens[&p.a].0, tokens[&p.b].0, p.venues.len(), p.venues.iter().map(|v| v.name.clone()).collect::<Vec<_>>().join(", ")));
+    }
+    let price_pool = find_price_pools(rpc, s, &toks)?;
+    Ok(Multi { tokens, pairs, price_pool })
+}
+/// Built-in finder: Uni / Sushi / Pancake V3 (every fee tier) and Uni / Sushi V2, pools with liquidity only
+fn discover_v2v3(rpc: &Rpc, s: &Sels, list: &[String]) -> Result<Vec<MultiPair>, String> {
     let v3f = [("UniV3", UNI_V3_FACTORY, [100u128, 500, 3000, 10000]), ("SushiV3", SUSHI_V3_FACTORY, [100, 500, 3000, 10000]), ("PancakeV3", PANCAKE_V3_FACTORY, [100, 500, 2500, 10000])];
     let v2f = [("UniV2", UNI_V2_FACTORY), ("SushiV2", SUSHI_V2_FACTORY)];
-    let list: Vec<String> = toks.into_iter().filter(|t| tokens.contains_key(t)).collect();
     let mut pairs = Vec::new();
-    let mut price_pool: HashMap<String, (String, bool, u128)> = HashMap::new();
     for i in 0..list.len() {
         for j in i + 1..list.len() {
             let (a, b) = (&list[i], &list[j]);
@@ -577,54 +674,59 @@ fn find_multi(rpc: &Rpc, s: &Sels) -> Result<Multi, String> {
                     }
                 }
             }
-            // keep only pools with liquidity (V3: liquidity() > 0; V2: both reserves > 0)
             let checks = rpc.batch(found.iter().map(|(p, _, dex)| ("eth_call", json!([{"to": p, "data": format!("0x{}", if *dex == 0 { &s.liq } else { &s.reserves })}, "latest"]))).collect())?;
             let mut venues = Vec::new();
             for ((pool, name, dex), r) in found.into_iter().zip(checks) {
                 let h = strip(r["result"].as_str().unwrap_or("")).to_string();
                 let live = if dex == 0 { word_f64(&h) } else if h.len() >= 128 { word_f64(&h[..64]).min(word_f64(&h[64..128])) } else { 0.0 };
-                if live <= 0.0 {
-                    continue;
-                }
-                if dex == 0 && name.starts_with("UniV3") && (a == WETH || b == WETH) {
-                    let t = if a == WETH { b } else { a };
-                    let liq = live as u128;
-                    if price_pool.get(t).map_or(true, |p| liq > p.2) {
-                        price_pool.insert(t.clone(), (pool.clone(), t.as_str() < WETH, liq));
-                    }
-                }
-                let config = if dex == 3 { w(3000) } else { w(0) };
-                venues.push(Venue { name, dex, pool, config, native: false });
-            }
-            for e in &extra {
-                let (ea, eb) = (e["a"].as_str().unwrap_or("").to_lowercase(), e["b"].as_str().unwrap_or("").to_lowercase());
-                if (ea == *a && eb == *b) || (ea == *b && eb == *a) {
-                    let cfg_hex = format!("{:0>64}", strip(e["config"].as_str().unwrap_or("0")).to_lowercase());
-                    venues.push(Venue {
-                        name: e["name"].as_str().unwrap_or("extra").into(),
-                        dex: e["dex"].as_u64().unwrap_or(99) as u8,
-                        pool: e["pool"].as_str().unwrap_or("0x0000000000000000000000000000000000000000").to_lowercase(),
-                        config: cfg_hex,
-                        native: e["native"].as_bool().unwrap_or(false),
-                    });
+                if live > 0.0 {
+                    let config = if dex == 3 { w(3000) } else { w(0) };
+                    venues.push(Venue { name, dex, pool, config, native: false });
                 }
             }
-            if venues.len() >= 2 {
-                log(&format!("Multi {}/{}: {} pools: {}", tokens[a].0, tokens[b].0, venues.len(), venues.iter().map(|v| v.name.clone()).collect::<Vec<_>>().join(", ")));
-                pairs.push(MultiPair { a: a.clone(), b: b.clone(), venues });
+            pairs.push(MultiPair { a: a.clone(), b: b.clone(), venues });
+        }
+    }
+    Ok(pairs)
+}
+/// For pricing gas and loan sizes: each token's deepest Uni V3 pool with WETH, or else with USDC
+fn find_price_pools(rpc: &Rpc, s: &Sels, toks: &[String]) -> Result<HashMap<String, (String, bool, bool)>, String> {
+    let mut out = HashMap::new();
+    for base in [WETH, USDC] {
+        for t in toks {
+            if t == WETH || t == base || out.contains_key(t) {
+                continue;
+            }
+            let calls = [100u128, 500, 3000, 10000].iter().map(|f| ("eth_call", json!([{"to": UNI_V3_FACTORY, "data": format!("0x{}{}{}{}", s.getpool, wa(t), wa(base), w(*f))}, "latest"]))).collect();
+            let pools: Vec<String> = rpc
+                .batch(calls)?
+                .into_iter()
+                .filter_map(|r| r["result"].as_str().map(|h| strip(h).to_string()))
+                .filter(|h| h.len() == 64 && h.chars().any(|c| c != '0'))
+                .map(|h| format!("0x{}", &h[24..]))
+                .collect();
+            let liq = rpc.batch(pools.iter().map(|p| ("eth_call", json!([{"to": p, "data": format!("0x{}", s.liq)}, "latest"]))).collect())?;
+            let best = pools.into_iter().zip(liq).map(|(p, r)| (p, word_f64(strip(r["result"].as_str().unwrap_or(""))))).filter(|x| x.1 > 0.0).max_by(|x, y| x.1.total_cmp(&y.1));
+            if let Some((p, _)) = best {
+                out.insert(t.clone(), (p, t.as_str() < base, base == USDC));
             }
         }
     }
-    let price_pool = price_pool.into_iter().map(|(t, (p, z, _))| (t, (p, z))).collect();
-    Ok(Multi { tokens, pairs, price_pool, sizes_eth: floats("MULTI_SIZES_ETH", "1,10") })
+    for t in toks {
+        if t != WETH && !out.contains_key(t) {
+            log(&format!("Multi: no Uni V3 pool to price {t}; its loans are skipped"));
+        }
+    }
+    Ok(out)
 }
-/// ETH per smallest unit of each Multi token, read at `tag` from its deepest Uni V3 pool with WETH
+/// ETH per smallest unit of each Multi token, read at `tag`
 fn multi_prices(rpc: &Rpc, s: &Sels, m: &Multi, tag: &str) -> HashMap<String, f64> {
     let mut out = HashMap::new();
     out.insert(WETH.to_string(), 1e-18);
-    let list: Vec<(&String, &(String, bool))> = m.price_pool.iter().collect();
-    let Ok(rs) = rpc.batch(list.iter().map(|(_, (p, _))| ("eth_call", json!([{"to": p, "data": format!("0x{}", s.slot0)}, tag]))).collect()) else { return out };
-    for ((t, (_, t_is_0)), r) in list.into_iter().zip(rs) {
+    let list: Vec<(&String, &(String, bool, bool))> = m.price_pool.iter().collect();
+    let Ok(rs) = rpc.batch(list.iter().map(|(_, (p, _, _))| ("eth_call", json!([{"to": p, "data": format!("0x{}", s.slot0)}, tag]))).collect()) else { return out };
+    let mut via_usdc = Vec::new();
+    for ((t, (_, t_is_0, usd)), r) in list.into_iter().zip(rs) {
         let h = strip(r["result"].as_str().unwrap_or(""));
         if h.len() < 64 {
             continue;
@@ -633,40 +735,95 @@ fn multi_prices(rpc: &Rpc, s: &Sels, m: &Multi, tag: &str) -> HashMap<String, f6
         if p <= 0.0 {
             continue;
         }
-        out.insert(t.clone(), if *t_is_0 { p / 1e18 } else { 1.0 / p / 1e18 });
+        let base_per_t = if *t_is_0 { p } else { 1.0 / p }; // raw base per raw token
+        if *usd {
+            via_usdc.push((t.clone(), base_per_t));
+        } else {
+            out.insert(t.clone(), base_per_t * 1e-18);
+        }
+    }
+    if let Some(u) = out.get(USDC).copied() {
+        for (t, x) in via_usdc {
+            out.insert(t, x * u);
+        }
     }
     out
 }
-/// Every pair, each token borrowed first, every size, every ordered pool pair (buy on x, sell on y)
-fn multi_jobs(m: &Multi, contract: &str, s: &Sels, prices: &HashMap<String, f64>, only: Option<&HashSet<usize>>) -> Vec<Job> {
-    let mut jobs = Vec::new();
+/// Stage 1 probe: sell the loan token on one venue (one-leg quote)
+struct Probe {
+    pi: usize,
+    loan: String,
+    other: String,
+    amt: u128,
+    eth: f64,
+    unit: f64,
+    vi: usize,
+    data: String,
+}
+/// Stage 1: every pair, each token borrowed first, every size, one-leg quote on every venue
+fn multi_probes(m: &Multi, s: &Sels, prices: &HashMap<String, f64>, sizes: &[f64], only: Option<&HashSet<usize>>) -> Vec<Probe> {
+    let mut out = Vec::new();
     for (pi, p) in m.pairs.iter().enumerate() {
         if only.is_some_and(|o| !o.contains(&pi)) {
             continue;
         }
         for (loan, other) in [(&p.a, &p.b), (&p.b, &p.a)] {
             let Some(unit) = prices.get(loan).copied() else { continue };
-            for eth in &m.sizes_eth {
+            for &eth in sizes {
                 let amt = (eth / unit) as u128;
-                for x in &p.venues {
-                    for y in &p.venues {
-                        if x.name == y.name && x.pool == y.pool {
-                            continue;
-                        }
-                        let (ls, os) = (&m.tokens[loan].0, &m.tokens[other].0);
-                        jobs.push(Job {
-                            pair: "Multi",
-                            label: format!("{ls}->{os} on {} / back on {} ({eth} ETH of {ls})", x.name, y.name),
-                            contract: contract.to_string(),
-                            quote_data: format!("0x{}{}", s.m_quote, multi_args(loan, other, amt, x, y, None)),
-                            dec: Dec::Multi,
-                            tok: Tok::Unit(unit),
-                            go: Go::Multi { loan: loan.clone(), other: other.clone(), amt, x: x.clone(), y: y.clone() },
-                            v3_idx: None,
-                            multi_idx: Some(pi),
-                        });
-                    }
+                for (vi, v) in p.venues.iter().enumerate() {
+                    let data = format!("0x{}{}", s.m_quote, multi_args(loan, amt, &[Leg { v, tin: loan, tout: other, amount_in: amt }], None));
+                    out.push(Probe { pi, loan: loan.clone(), other: other.clone(), amt, eth, unit, vi, data });
                 }
+            }
+        }
+    }
+    out
+}
+/// Stage 2: exact round trips (borrow -> buy on x -> sell on y -> repay) for the TOP_BUY venues that
+/// paid most in stage 1, selling back on every other venue. Same idea as scripts/alldex.py.
+fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs: &[String], top_buy: usize) -> Vec<Job> {
+    let mut groups: Vec<((usize, String, u128), Vec<(i128, usize)>)> = Vec::new();
+    for (p, d) in probes.iter().zip(revs) {
+        let key = (p.pi, p.loan.clone(), p.amt);
+        let pos = match groups.iter().position(|g| g.0 == key) {
+            Some(i) => i,
+            None => {
+                groups.push((key, Vec::new()));
+                groups.len() - 1
+            }
+        };
+        let Some(body) = d.strip_prefix("0x").and_then(|b| b.strip_prefix(s.e_mquote.as_str())) else { continue };
+        let got = decode_mquote(body).and_then(|q| q.into_iter().find(|(t, _)| *t == p.other).map(|x| x.1)).unwrap_or(0);
+        if got > 0 {
+            groups[pos].1.push((got, p.vi));
+        }
+    }
+    let mut jobs = Vec::new();
+    for ((pi, loan, amt), mut ranked) in groups {
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        let pr = &m.pairs[pi];
+        let Some(probe) = probes.iter().find(|p| p.pi == pi && p.loan == loan && p.amt == amt) else { continue };
+        let other = probe.other.clone();
+        let (ls, os) = (&m.tokens[&loan].0, &m.tokens[&other].0);
+        for &(_, xi) in ranked.iter().take(top_buy) {
+            for (yi, y) in pr.venues.iter().enumerate() {
+                if yi == xi {
+                    continue;
+                }
+                let x = &pr.venues[xi];
+                let legs = [Leg { v: x, tin: &loan, tout: &other, amount_in: amt }, Leg { v: y, tin: &other, tout: &loan, amount_in: 0 }];
+                jobs.push(Job {
+                    pair: "Multi",
+                    label: format!("{ls}->{os} on {} / back on {} ({} ETH of {ls})", x.name, y.name, probe.eth),
+                    contract: contract.to_string(),
+                    quote_data: format!("0x{}{}", s.m_quote, multi_args(&loan, amt, &legs, None)),
+                    dec: Dec::Multi,
+                    tok: Tok::Unit(probe.unit),
+                    go: Go::Multi { loan: loan.clone(), other: other.clone(), amt, x: x.clone(), y: y.clone() },
+                    v3_idx: None,
+                    multi_idx: Some(pi),
+                });
             }
         }
     }
@@ -678,11 +835,6 @@ struct Cfg {
     ws_url: Option<String>,
     send_rpc: String,
     auto: bool,
-    min_pct: f64,
-    min_usd: f64,
-    tip_share: f64,
-    loss_cap: f64,
-    prio_wei: u128,
     builders: Vec<String>,
     verbose: bool,
     pending_blocks: u64,
@@ -710,11 +862,6 @@ fn load_cfg() -> Cfg {
         ws_url: env::var("WS_URL").ok().filter(|s| !s.is_empty()),
         send_rpc: env::var("SEND_RPC_URL").unwrap_or_else(|_| "https://rpc.flashbots.net/fast".into()),
         auto: env::var("AUTO_EXECUTE").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false),
-        min_pct: envf("MIN_PROFIT_PCT", 0.3),
-        min_usd: envf("MIN_PROFIT_USD", 0.0),
-        tip_share: envf("TIP_SHARE", 0.5),
-        loss_cap: envf("DAILY_LOSS_CAP_USD", 500.0),
-        prio_wei: (envf("PRIORITY_GWEI", 1.0) * 1e9) as u128,
         builders: env::var("BUILDER_URLS")
             .unwrap_or_else(|_| "https://relay.flashbots.net,https://rpc.beaverbuild.org,https://rpc.titanbuilder.xyz,https://rsync-builder.xyz".into())
             .split(',')
@@ -861,6 +1008,130 @@ fn eth_usd(sp: f64) -> f64 {
     if p > 0.0 { 1.0 / p } else { 0.0 }
 }
 
+// ---------------------------------------------------------------- trigger settings (trigger.py)
+/// The numbers that decide when to fire. They come from trigger.py (run with python3, prints JSON);
+/// the file is re-read whenever it changes, so edits apply without a restart.
+#[derive(Clone, Debug, PartialEq)]
+struct Trig {
+    min_pct: f64,
+    min_usd: f64,
+    tip_share: f64,
+    loss_cap: f64,
+    prio_wei: u128,
+    sizes_eth: Vec<f64>,
+    top_buy: usize,
+}
+/// Fallback when there is no trigger.py: the env values, else the project defaults
+fn trig_defaults() -> Trig {
+    Trig {
+        min_pct: envf("MIN_PROFIT_PCT", 0.3),
+        min_usd: envf("MIN_PROFIT_USD", 0.0),
+        tip_share: envf("TIP_SHARE", 0.5),
+        loss_cap: envf("DAILY_LOSS_CAP_USD", 500.0),
+        prio_wei: (envf("PRIORITY_GWEI", 1.0) * 1e9) as u128,
+        sizes_eth: floats("MULTI_SIZES_ETH", "1,10"),
+        top_buy: envf("TOP_BUY", 3.0) as usize,
+    }
+}
+/// Read trigger.py's JSON; a field left out keeps its fallback. Refuses values that make no sense.
+fn trig_from_json(v: &Value, d: &Trig) -> Result<Trig, String> {
+    let f = |k: &str, dv: f64| match &v[k] {
+        Value::Null => Ok(dv),
+        x => x.as_f64().filter(|n| n.is_finite()).ok_or(format!("{k} is not a number: {x}")),
+    };
+    let sizes = match &v["sizes_eth"] {
+        Value::Null => d.sizes_eth.clone(),
+        Value::Array(a) => a.iter().map(|x| x.as_f64().filter(|n| *n > 0.0 && n.is_finite())).collect::<Option<Vec<f64>>>().ok_or("sizes_eth must be positive numbers")?,
+        x => return Err(format!("sizes_eth must be a list: {x}")),
+    };
+    let t = Trig {
+        min_pct: f("min_pct", d.min_pct)?,
+        min_usd: f("min_usd", d.min_usd)?,
+        tip_share: f("tip_share", d.tip_share)?,
+        loss_cap: f("loss_cap_usd", d.loss_cap)?,
+        prio_wei: (f("priority_gwei", d.prio_wei as f64 / 1e9)? * 1e9) as u128,
+        sizes_eth: sizes,
+        top_buy: f("top_buy", d.top_buy as f64)? as usize,
+    };
+    if !(0.0..=100.0).contains(&t.min_pct) {
+        return Err(format!("min_pct {} must be 0..100", t.min_pct));
+    }
+    if t.min_usd < 0.0 || t.loss_cap <= 0.0 {
+        return Err("min_usd must be >= 0 and loss_cap_usd > 0".into());
+    }
+    if !(0.0..=0.95).contains(&t.tip_share) {
+        return Err(format!("tip_share {} must be 0..0.95", t.tip_share));
+    }
+    if t.prio_wei > 200_000_000_000 {
+        return Err("priority_gwei above 200 looks like a typo".into());
+    }
+    if t.sizes_eth.is_empty() || t.sizes_eth.len() > 8 || t.top_buy == 0 || t.top_buy > 20 {
+        return Err("need 1..8 sizes_eth and top_buy 1..20".into());
+    }
+    Ok(t)
+}
+struct TrigSrc {
+    file: Option<String>,
+    python: String,
+    mtime: Option<SystemTime>,
+    checked: Instant,
+    fallback: Trig,
+    cur: Trig,
+}
+impl TrigSrc {
+    fn new() -> TrigSrc {
+        let file = env::var("TRIGGER_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::path::Path::new("trigger.py").exists().then(|| "trigger.py".to_string()));
+        let d = trig_defaults();
+        let mut t = TrigSrc { file, python: env::var("TRIGGER_PYTHON").unwrap_or_else(|_| "python3".into()), mtime: None, checked: Instant::now(), fallback: d.clone(), cur: d };
+        t.reload(true);
+        t
+    }
+    /// Re-run trigger.py if it changed. A broken edit is logged and the last good settings stay.
+    fn reload(&mut self, first: bool) {
+        self.checked = Instant::now();
+        let Some(f) = self.file.clone() else {
+            if first {
+                log("trigger: no trigger.py, using arb.env values");
+            }
+            return;
+        };
+        let m = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+        if !first && m == self.mtime {
+            return;
+        }
+        self.mtime = m;
+        let res = match std::process::Command::new(&self.python).arg(&f).output() {
+            Ok(o) if o.status.success() => serde_json::from_slice::<Value>(&o.stdout).map_err(|e| format!("not JSON: {e}")).and_then(|v| trig_from_json(&v, &self.fallback)),
+            Ok(o) => Err(format!("{}: {}", o.status, String::from_utf8_lossy(&o.stderr).chars().take(300).collect::<String>())),
+            Err(e) => Err(format!("could not run {} {f}: {e}", self.python)),
+        };
+        match res {
+            Ok(t) => {
+                if first || t != self.cur {
+                    log(&format!(
+                        "trigger {f}: min {}% and ${}, tip {}% of net, loss cap ${}/day, priority {} gwei, sizes {:?} ETH, top {} buy pools",
+                        t.min_pct, t.min_usd, t.tip_share * 100.0, t.loss_cap, t.prio_wei as f64 / 1e9, t.sizes_eth, t.top_buy
+                    ));
+                    if t.min_pct < 0.3 {
+                        log(&format!("trigger: NOTE min_pct {}% is below the project default 0.3%", t.min_pct));
+                    }
+                }
+                self.cur = t;
+            }
+            Err(e) => {
+                if first {
+                    eprintln!("trigger {f}: {e}. Fix it first; not starting.");
+                    std::process::exit(1);
+                }
+                log(&format!("trigger {f}: {e}. Keeping the last good settings."));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- shared state
 struct Shared {
     cfg: Cfg,
@@ -874,6 +1145,17 @@ struct Shared {
     chain_id: u128,
     /// (day, gas lost today USD, pending block-mode tx: (hash, gas price, eth usd, sent at block))
     send: Mutex<(u64, f64, Option<(String, u128, f64, u64)>)>,
+    trig: Mutex<TrigSrc>,
+}
+impl Shared {
+    /// Current trigger settings (checks trigger.py for edits at most every 3 s)
+    fn trig(&self) -> Trig {
+        let mut g = self.trig.lock().unwrap();
+        if g.checked.elapsed() >= Duration::from_secs(3) {
+            g.reload(false);
+        }
+        g.cur.clone()
+    }
 }
 struct Head {
     bn: u64,
@@ -884,12 +1166,32 @@ struct Head {
     prices: HashMap<String, f64>,
 }
 /// Jobs for this head: the single-pair contracts plus, if set, MultiTokenArb (optionally only some pairs)
-fn all_jobs(sh: &Shared, h: &Head, only_multi: Option<&HashSet<usize>>) -> Vec<Job> {
+/// `quote` runs a list of (from, to, data) quotes and returns each one's revert data ("" if none).
+type QuoteRunner<'a> = &'a dyn Fn(Vec<(String, String, String)>) -> Vec<String>;
+fn all_jobs(sh: &Shared, h: &Head, t: &Trig, only_multi: Option<&HashSet<usize>>, quote: QuoteRunner) -> Vec<Job> {
     let mut jobs = make_jobs(&sh.cfg, &sh.s, &sh.v3_pools, h.btc_eth, h.usd);
     if let (Some(m), Some(c)) = (&sh.multi, sh.cfg.contracts.iter().find(|(p, _)| *p == "Multi")) {
-        jobs.extend(multi_jobs(m, &c.1, &sh.s, &h.prices, only_multi));
+        let probes = multi_probes(m, &sh.s, &h.prices, &t.sizes_eth, only_multi);
+        if !probes.is_empty() {
+            let from = sh.owners["Multi"].clone();
+            let revs = quote(probes.iter().map(|p| (from.clone(), c.1.clone(), p.data.clone())).collect());
+            jobs.extend(multi_round_trips(m, &c.1, &sh.s, &probes, &revs, t.top_buy));
+        }
     }
     jobs
+}
+/// Revert data of our call inside an eth_simulateV1 result ("" if their tx failed or nothing came back)
+fn sim_revert(r: &Value) -> (String, bool) {
+    let Some(calls) = r["result"][0]["calls"].as_array() else { return (String::new(), false) };
+    if calls.len() < 2 || calls[0]["status"].as_str() != Some("0x1") {
+        return (String::new(), false);
+    }
+    let q = &calls[1];
+    let mut d = q["returnData"].as_str().unwrap_or("").to_lowercase();
+    if (d.is_empty() || d == "0x") && q["error"].is_object() {
+        d = q["error"]["data"].as_str().unwrap_or("").to_lowercase();
+    }
+    (d, true)
 }
 fn read_head(sh: &Shared, tag: &str) -> Result<Head, String> {
     let r = sh.rpc.batch(vec![
@@ -909,6 +1211,60 @@ fn read_head(sh: &Shared, tag: &str) -> Result<Head, String> {
     Ok(Head { bn, base: hex_u128(&b["baseFeePerGas"]), btc_eth: wbtc_in_eth(sqrt_p(&r[1])), usd: eth_usd(sqrt_p(&r[2])), prices })
 }
 
+const V4_POOL_MANAGER: &str = "0x000000000004444c5dc75cb358380d2e3de08a90";
+const EKUBO_CORE: &str = "0x00000000000014aa86c5d3c41765bb24e11bd701";
+const BAL_VAULT: &str = "0xba12222222228d8ba445958a75a0704d566bf2c8";
+/// Uni V4 pool id = keccak(abi.encode(currency0, currency1, fee, tickSpacing, hooks)); config = fee | ts << 24
+fn v4_pool_id(a: &str, b: &str, v: &Venue) -> String {
+    let zero = "0x0000000000000000000000000000000000000000";
+    let sub = |t: &str| if v.native && t == WETH { zero.to_string() } else { t.to_string() };
+    let (mut c0, mut c1) = (sub(a), sub(b));
+    if c1 < c0 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    let cfg = u128::from_str_radix(&v.config[32..], 16).unwrap_or(0);
+    let (fee, ts) = (cfg & 0xffffff, (cfg >> 24) & 0xffffff);
+    let body = format!("{}{}{}{}{}", wa(&c0), wa(&c1), w(fee), w(ts), wa(&v.pool));
+    format!("0x{}", hex::encode(keccak(&hex::decode(body).unwrap_or_default())))
+}
+/// MultiTokenArb pairs with a pool that traded in this block (one eth_getLogs). A gap only opens where
+/// a price just moved, so block mode quotes only these instead of all pools every block.
+fn moved_pairs(sh: &Shared, tag: &str) -> Result<HashSet<usize>, String> {
+    let Some(m) = &sh.multi else { return Ok(HashSet::new()) };
+    let mut addrs: Vec<String> = vec![V4_POOL_MANAGER.into(), EKUBO_CORE.into(), BAL_VAULT.into()];
+    for p in &m.pairs {
+        for v in &p.venues {
+            if !matches!(v.dex, 1 | 2 | 6) && !addrs.contains(&v.pool) {
+                addrs.push(v.pool.clone());
+            }
+        }
+    }
+    let logs = sh.rpc.call("eth_getLogs", json!([{"fromBlock": tag, "toBlock": tag, "address": addrs}]))?;
+    let mut hit_addr = HashSet::new();
+    let mut v4_ids = HashSet::new();
+    for l in logs.as_array().into_iter().flatten() {
+        let a = l["address"].as_str().unwrap_or("").to_lowercase();
+        if a == V4_POOL_MANAGER {
+            if let Some(id) = l["topics"].get(1).and_then(|t| t.as_str()) {
+                v4_ids.insert(id.to_lowercase());
+            }
+        }
+        hit_addr.insert(a);
+    }
+    let mut out = HashSet::new();
+    for (i, p) in m.pairs.iter().enumerate() {
+        let moved = p.venues.iter().any(|v| match v.dex {
+            1 => v4_ids.contains(&v4_pool_id(&p.a, &p.b, v)),
+            2 => hit_addr.contains(EKUBO_CORE),
+            6 => hit_addr.contains(BAL_VAULT),
+            _ => hit_addr.contains(&v.pool),
+        });
+        if moved {
+            out.insert(i);
+        }
+    }
+    Ok(out)
+}
 // ---------------------------------------------------------------- block loop (morpho_watcher.py)
 fn block_loop(sh: Arc<Shared>) {
     let mut last = 0u64;
@@ -921,6 +1277,7 @@ fn block_loop(sh: Arc<Shared>) {
 }
 fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     let (cfg, s) = (&sh.cfg, &sh.s);
+    let t = sh.trig();
     let bn = hex_u128(&sh.rpc.call("eth_blockNumber", json!([]))?) as u64;
     if bn == *last {
         thread::sleep(Duration::from_millis(500));
@@ -929,7 +1286,7 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     *last = bn;
     let tag = format!("0x{bn:x}");
     let h = read_head(sh, &tag)?;
-    let gas_price = h.base + cfg.prio_wei;
+    let gas_price = h.base + t.prio_wei;
 
     // receipt of the tx sent earlier (loss cap bookkeeping)
     {
@@ -956,7 +1313,27 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         }
     }
 
-    let jobs = all_jobs(sh, &h, None);
+    let runner = |items: Vec<(String, String, String)>| -> Vec<String> {
+        let calls = items.iter().map(|(f, to, d)| ("eth_call", json!([{"from": f, "to": to, "data": d}, tag]))).collect();
+        match sh.rpc.batch(calls) {
+            Ok(rs) => rs.iter().map(|r| revert_data(r).unwrap_or_default()).collect(),
+            Err(e) => {
+                log(&format!("block: stage-1 quotes failed: {e}"));
+                vec![String::new(); items.len()]
+            }
+        }
+    };
+    // only pairs whose pools traded this block (FULL_SCAN=1 quotes every pair every block)
+    let only = if env::var("FULL_SCAN").is_ok_and(|v| v == "1") { None } else { Some(moved_pairs(sh, &tag)?) };
+    if only.as_ref().is_some_and(|o| o.is_empty()) && sh.cfg.contracts.iter().all(|c| c.0 == "Multi") {
+        return Ok(());
+    }
+    if cfg.verbose {
+        if let (Some(o), Some(m)) = (&only, &sh.multi) {
+            log(&format!("block {bn}: {} pairs moved: {}", o.len(), o.iter().map(|i| format!("{}/{}", m.tokens[&m.pairs[*i].a].0, m.tokens[&m.pairs[*i].b].0)).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    let jobs = all_jobs(sh, &h, &t, only.as_ref(), &runner);
     let resps = sh.rpc.batch(jobs.iter().map(|j| ("eth_call", json!([{"from": sh.owners[j.pair], "to": j.contract, "data": j.quote_data}, tag]))).collect())?;
     let mut best: Option<(usize, u128, u128, f64, f64, f64)> = None; // job, loan, back, net, loan_eth, gas_eth
     let mut closest: Option<(usize, f64, f64)> = None;
@@ -978,7 +1355,7 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         if net > 0.0 || cfg.verbose {
             log(&format!("#{bn} {:10} {:45} gross {gross:+.6} ETH gas {gas_eth:.6} net {net:+.6} ETH (${:+.2}, {pct:+.3}%)", j.pair, j.label, net * h.usd));
         }
-        if pct >= cfg.min_pct && net * h.usd >= cfg.min_usd && best.map_or(true, |b| net > b.3) {
+        if pct >= t.min_pct && net * h.usd >= t.min_usd && best.map_or(true, |b| net > b.3) {
             best = Some((i, loan, back, net, loan_eth, gas_eth));
         }
     }
@@ -989,7 +1366,7 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
             });
             log(&format!(
                 "#{bn} no trade >= {}% (ETH ${:.0}, WBTC {:.4} ETH, base fee {:.3} gwei, {} quotes); {near}",
-                cfg.min_pct,
+                t.min_pct,
                 h.usd,
                 h.btc_eth,
                 h.base as f64 / 1e9,
@@ -1006,12 +1383,12 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         log("previous tx still pending, not sending another");
         return Ok(());
     }
-    if st.1 >= cfg.loss_cap {
+    if st.1 >= t.loss_cap {
         log(&format!("daily loss cap hit (${:.2}), not sending", st.1));
         return Ok(());
     }
     let sender = addr_of(key);
-    let rule_eth = loan_eth * cfg.min_pct / 100.0;
+    let rule_eth = loan_eth * t.min_pct / 100.0;
     let data = j.build_go(s, j.to_loan_units(rule_eth + gas_eth, h.btc_eth));
     let gas = match sh.rpc.call("eth_estimateGas", json!([{"from": sender, "to": j.contract, "data": data}, tag])) {
         Ok(g) => hex_u128(&g),
@@ -1023,12 +1400,12 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     let gas_limit = gas * 12 / 10;
     let real_gas_eth = (gas_limit * gas_price) as f64 / 1e18;
     let real_net = net + gas_eth - real_gas_eth;
-    if 100.0 * real_net / loan_eth < cfg.min_pct {
-        log(&format!("with real gas {gas_limit} net is {real_net:+.6} ETH, below {}%; skipping", cfg.min_pct));
+    if 100.0 * real_net / loan_eth < t.min_pct {
+        log(&format!("with real gas {gas_limit} net is {real_net:+.6} ETH, below {}%; skipping", t.min_pct));
         return Ok(());
     }
-    let tip_eth = (cfg.tip_share * real_net).min(real_net - rule_eth).max(0.0);
-    let prio = cfg.prio_wei + (tip_eth * 1e18 / gas_limit as f64) as u128;
+    let tip_eth = (t.tip_share * real_net).min(real_net - rule_eth).max(0.0);
+    let prio = t.prio_wei + (tip_eth * 1e18 / gas_limit as f64) as u128;
     let minp = j.to_loan_units(rule_eth + real_gas_eth + tip_eth, h.btc_eth);
     let data = j.build_go(s, minp);
     let nonce = hex_u128(&sh.rpc.call("eth_getTransactionCount", json!([sender, "pending"]))?);
@@ -1121,7 +1498,7 @@ fn backrun_loop(sh: Arc<Shared>) {
         let (mut ws, _) = match tungstenite::connect(ws_url.as_str()) {
             Ok(x) => x,
             Err(e) => {
-                log(&format!("backrun: websocket connect failed: {e}"));
+                log(&hide(&format!("backrun: websocket connect failed: {e}")));
                 thread::sleep(Duration::from_secs(3));
                 continue;
             }
@@ -1192,7 +1569,26 @@ fn backrun_loop(sh: Arc<Shared>) {
                     seen.clear();
                 }
             }
-            let jobs: Vec<Job> = all_jobs(&sh, &head, Some(&multi))
+            let t = sh.trig();
+            let tag = format!("0x{:x}", head.bn);
+            let victim = as_call(&tx);
+            let runner = |items: Vec<(String, String, String)>| -> Vec<String> {
+                let calls = items
+                    .iter()
+                    .map(|(f, to, d)| {
+                        let blk = json!({"calls": [victim, {"from": f, "to": to, "input": d}]});
+                        ("eth_simulateV1", json!([{"blockStateCalls": [blk], "validation": false}, tag]))
+                    })
+                    .collect();
+                match sh.rpc.batch(calls) {
+                    Ok(rs) => rs.iter().map(|r| sim_revert(r).0).collect(),
+                    Err(e) => {
+                        log(&format!("backrun: stage-1 simulate failed: {e}"));
+                        vec![String::new(); items.len()]
+                    }
+                }
+            };
+            let jobs: Vec<Job> = all_jobs(&sh, &head, &t, Some(&multi), &runner)
                 .into_iter()
                 .filter(|j| match (j.v3_idx, j.multi_idx) {
                     (Some(i), _) => v3.contains(&i),
@@ -1203,8 +1599,6 @@ fn backrun_loop(sh: Arc<Shared>) {
             if jobs.is_empty() {
                 continue;
             }
-            let tag = format!("0x{:x}", head.bn);
-            let victim = as_call(&tx);
             // one eth_simulateV1 per job: each quote runs on its own copy of state, right after their tx
             let calls = jobs
                 .iter()
@@ -1238,9 +1632,9 @@ fn backrun_loop(sh: Arc<Shared>) {
                 }
                 let Some((loan, back)) = j.decode(s, &d) else { continue };
                 let (gross, loan_eth) = j.value_eth(loan, back, head.btc_eth);
-                let gas_eth = gas_guess(j.pair) * 1.2 * (next_base + cfg.prio_wei) as f64 / 1e18;
+                let gas_eth = gas_guess(j.pair) * 1.2 * (next_base + t.prio_wei) as f64 / 1e18;
                 let pre_tip = gross - gas_eth;
-                let tip = (cfg.tip_share * pre_tip).max(0.0);
+                let tip = (t.tip_share * pre_tip).max(0.0);
                 let net = pre_tip - tip;
                 let pct = if loan_eth > 0.0 { 100.0 * net / loan_eth } else { 0.0 };
                 if cfg.verbose || pre_tip > 0.0 {
@@ -1252,7 +1646,7 @@ fn backrun_loop(sh: Arc<Shared>) {
                         net * head.usd
                     ));
                 }
-                if pct >= cfg.min_pct && net * head.usd >= cfg.min_usd && best.map_or(true, |b| net > b.1) {
+                if pct >= t.min_pct && net * head.usd >= t.min_usd && best.map_or(true, |b| net > b.1) {
                     best = Some((i, net, loan_eth, gas_eth, tip));
                 }
             }
@@ -1262,7 +1656,7 @@ fn backrun_loop(sh: Arc<Shared>) {
             let Some(key) = &sh.key else { continue }; // dry run
             {
                 let st = sh.send.lock().unwrap();
-                if st.0 == today() && st.1 >= cfg.loss_cap {
+                if st.0 == today() && st.1 >= t.loss_cap {
                     log("daily loss cap hit, not sending");
                     continue;
                 }
@@ -1276,10 +1670,10 @@ fn backrun_loop(sh: Arc<Shared>) {
             };
             // minProfit covers the % rule + gas + tip, so if anything changed the contract reverts and
             // builders drop the bundle: a bad trade is never mined.
-            let need = loan_eth * cfg.min_pct / 100.0 + gas_eth + tip;
+            let need = loan_eth * t.min_pct / 100.0 + gas_eth + tip;
             let minp = j.to_loan_units(need, head.btc_eth);
             let gas_limit = (gas_guess(j.pair) * 1.2) as u128;
-            let prio = cfg.prio_wei + (tip * 1e18 / gas_limit as f64) as u128;
+            let prio = t.prio_wei + (tip * 1e18 / gas_limit as f64) as u128;
             let sender = addr_of(key);
             let nonce = match sh.rpc.call("eth_getTransactionCount", json!([sender, "latest"])) {
                 Ok(n) => hex_u128(&n),
@@ -1330,8 +1724,8 @@ fn main() {
             eprintln!("Multi pool lookup failed: {e}");
             std::process::exit(1)
         });
-        let routes: usize = m.pairs.iter().map(|p| p.venues.len() * (p.venues.len() - 1) * 2 * m.sizes_eth.len()).sum();
-        log(&format!("Multi: {} pairs with 2+ pools, {routes} quotes per block (both directions, each token first)", m.pairs.len()));
+        let venues: usize = m.pairs.iter().map(|p| p.venues.len()).sum();
+        log(&format!("Multi: {} pairs with 2+ pools, {venues} pools; per block: one-leg quote on every pool, both directions, every size, then round trips for the best buys", m.pairs.len()));
         Some(m)
     } else {
         None
@@ -1359,7 +1753,8 @@ fn main() {
         log("DRY RUN: prints what it would send, sends nothing (AUTO_EXECUTE=true to send)");
         None
     };
-    log(&format!("rule: net after gas and tip >= {}% of loan and >= ${}; daily loss cap ${}", cfg.min_pct, cfg.min_usd, cfg.loss_cap));
+    let trig = TrigSrc::new();
+    log(&format!("rule: net after gas, pool fees, slippage and tip >= {}% of loan and >= ${}; daily loss cap ${}", trig.cur.min_pct, trig.cur.min_usd, trig.cur.loss_cap));
 
     let chain_id = rpc.call("eth_chainId", json!([])).map(|v| hex_u128(&v)).unwrap_or(1);
     let want_backrun = mode == "backrun" || mode == "both";
@@ -1378,6 +1773,7 @@ fn main() {
         auth: random_key(),
         chain_id,
         send: Mutex::new((today(), 0.0, None)),
+        trig: Mutex::new(trig),
     });
     match mode.as_str() {
         "block" => block_loop(sh),
@@ -1446,10 +1842,14 @@ mod tests {
         let prices = multi_prices(&rpc, &s, &m, &tag);
         println!("block {bn}, ETH per raw unit: {prices:?}");
         let fake = "0x00000000000000000000000000000000000a4b1e";
-        let jobs = multi_jobs(&m, fake, &s, &prices, None);
-        let resps = rpc
-            .batch(jobs.iter().map(|j| ("eth_call", json!([{"to": fake, "data": j.quote_data}, tag, {fake: {"code": code.trim()}}]))).collect())
-            .unwrap();
+        let call = |data: &str| ("eth_call", json!([{"to": fake, "data": data}, tag, {fake: {"code": code.trim()}}]));
+        let t = trig_defaults();
+        let probes = multi_probes(&m, &s, &prices, &t.sizes_eth, None);
+        let pr = rpc.batch(probes.iter().map(|p| call(&p.data)).collect()).unwrap();
+        let revs: Vec<String> = pr.iter().map(|r| revert_data(r).unwrap_or_default()).collect();
+        println!("stage 1: {} one-leg quotes", probes.len());
+        let jobs = multi_round_trips(&m, fake, &s, &probes, &revs, t.top_buy);
+        let resps = rpc.batch(jobs.iter().map(|j| call(&j.quote_data)).collect()).unwrap();
         let mut ok = 0;
         for (j, r) in jobs.iter().zip(&resps) {
             let d = revert_data(r).unwrap_or_default();
@@ -1469,16 +1869,48 @@ mod tests {
     fn multi_encoding() {
         // quote() args: two offsets, then Loan[1], then Step[2]
         let v = Venue { name: "x".into(), dex: 0, pool: "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640".into(), config: w(0), native: false };
-        let a = multi_args(WETH, USDC, 5, &v, &v, None);
+        let legs = [Leg { v: &v, tin: WETH, tout: USDC, amount_in: 5 }, Leg { v: &v, tin: USDC, tout: WETH, amount_in: 0 }];
+        let a = multi_args(WETH, 5, &legs, None);
         assert_eq!(a.len(), 64 * (2 + 3 + 1 + 16));
         assert_eq!(&a[..64], &w(0x40));
         assert_eq!(&a[64..128], &w(0x40 + 96));
-        let g = multi_args(WETH, USDC, 5, &v, &v, Some((WETH, 9)));
+        let g = multi_args(WETH, 5, &legs, Some((WETH, 9)));
         assert_eq!(&g[..64], &w(0x80));
         assert_eq!(&g[128..192], &wa(WETH));
         // Quote(address[],int256[]) with a negative delta
         let body = format!("{}{}{}{}{}{}{}{}", w(0x40), w(0xa0), w(2), wa(WETH), wa(USDC), w(2), w(7), "f".repeat(63) + "d");
         assert_eq!(decode_mquote(&body), Some(vec![(WETH.to_string(), 7), (USDC.to_string(), -3)]));
+    }
+    /// MULTI_POOLS_FILE=pools.json cargo test --bin arbrun v4_ids -- --ignored
+    #[test]
+    #[ignore]
+    fn v4_ids() {
+        let list: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(env::var("MULTI_POOLS_FILE").unwrap()).unwrap()).unwrap();
+        let mut n = 0;
+        for e in list.iter().filter(|e| e["dex"] == 1) {
+            let name = e["name"].as_str().unwrap();
+            let want = &name[name.find("id 0x").unwrap() + 3..];
+            let v = Venue { name: name.into(), dex: 1, pool: e["pool"].as_str().unwrap().into(), config: format!("{:0>64}", strip(e["config"].as_str().unwrap())), native: e["native"].as_bool().unwrap() };
+            assert_eq!(v4_pool_id(e["a"].as_str().unwrap(), e["b"].as_str().unwrap(), &v), want, "{name}");
+            n += 1;
+        }
+        println!("{n} V4 pool ids match");
+        assert!(n > 0);
+    }
+    #[test]
+    fn hides_keys() {
+        assert_eq!(hide("https://x.chainstack.com/abc123: status code 429"), "https://x.chainstack.com/<hidden> status code 429");
+        assert_eq!(hide("wss://h.io/k/v ok https://plain.org"), "wss://h.io/<hidden> ok https://plain.org");
+    }
+    #[test]
+    fn trigger_json() {
+        let d = Trig { min_pct: 0.3, min_usd: 0.0, tip_share: 0.5, loss_cap: 500.0, prio_wei: 1_000_000_000, sizes_eth: vec![1.0, 10.0], top_buy: 3 };
+        let t = trig_from_json(&json!({"min_pct": 0.25, "sizes_eth": [2, 5.5], "priority_gwei": 2}), &d).unwrap();
+        assert_eq!((t.min_pct, t.prio_wei, t.sizes_eth.clone(), t.tip_share, t.top_buy), (0.25, 2_000_000_000, vec![2.0, 5.5], 0.5, 3));
+        assert_eq!(trig_from_json(&json!({}), &d).unwrap(), d);
+        for bad in [json!({"min_pct": -1}), json!({"tip_share": 1.5}), json!({"sizes_eth": []}), json!({"sizes_eth": [0]}), json!({"min_pct": "x"}), json!({"loss_cap_usd": 0})] {
+            assert!(trig_from_json(&bad, &d).is_err(), "{bad}");
+        }
     }
     #[test]
     fn decode_quote() {

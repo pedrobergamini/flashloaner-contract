@@ -3,3 +3,4 @@ arb.env
 *.log
 *.log.old
 live.txt
+pools.json
