@@ -121,6 +121,8 @@ struct Rpc {
     /// requests per second allowed by the node plan (RPC_RPS, 0 = no limit); next free send time
     rps: f64,
     next: Mutex<Instant>,
+    /// node requests sent (each call in a batch counts, as the node plan counts them) since `since`
+    used: Mutex<(Instant, u64)>,
 }
 impl Rpc {
     fn new(url: &str) -> Self {
@@ -130,6 +132,7 @@ impl Rpc {
             id: AtomicU64::new(0),
             rps: envf("RPC_RPS", 0.0),
             next: Mutex::new(Instant::now()),
+            used: Mutex::new((Instant::now(), 0)),
         }
     }
     /// Wait until `n` more requests fit under RPC_RPS (a batch of n calls counts as n)
@@ -150,7 +153,15 @@ impl Rpc {
     }
     fn post(&self, url: &str, body: &Value) -> Result<Value, String> {
         if url == self.url {
-            self.pace(body.as_array().map_or(1, |a| a.len()));
+            let n = body.as_array().map_or(1, |a| a.len());
+            self.pace(n);
+            let mut u = self.used.lock().unwrap();
+            u.1 += n as u64;
+            let secs = u.0.elapsed().as_secs_f64();
+            if secs >= envf("REQ_REPORT_SECS", 3600.0) {
+                log(&format!("node requests: {} in the last {:.0} min ({:.0}/hour)", u.1, secs / 60.0, u.1 as f64 * 3600.0 / secs));
+                *u = (Instant::now(), 0);
+            }
         }
         self.agent
             .post(url)
@@ -384,6 +395,8 @@ enum Go {
     V3 { a: String, b: String, tok: String, amt: u128 },
     /// borrow `loan` (amt), sell it on venue x for `other`, sell all of `other` back on venue y
     Multi { loan: String, other: String, amt: u128, x: Venue, y: Venue },
+    /// a route learned from another bot's profitable flash loan (learner.py): borrow `loan`, run every leg in order
+    Route { loan: String, amt: u128, legs: Vec<(Venue, String, String)> },
 }
 #[derive(Clone)]
 struct Job {
@@ -446,6 +459,10 @@ impl Job {
                 let legs = [Leg { v: x, tin: loan, tout: other, amount_in: *amt }, Leg { v: y, tin: other, tout: loan, amount_in: 0 }];
                 format!("0x{}{}", s.m_go, multi_args(loan, *amt, &legs, Some((loan, minp))))
             }
+            Go::Route { loan, amt, legs } => {
+                let l = route_legs(legs, *amt);
+                format!("0x{}{}", s.m_go, multi_args(loan, *amt, &l, Some((loan, minp))))
+            }
         }
     }
     /// (loan, back) in loan-token units, from the contract's revert data
@@ -454,7 +471,10 @@ impl Job {
             Dec::Quote => &s.e_quote,
             Dec::NotEnough2 => &s.e_ne2,
             Dec::Multi => {
-                let Go::Multi { loan, amt, .. } = &self.go else { return None };
+                let (loan, amt) = match &self.go {
+                    Go::Multi { loan, amt, .. } | Go::Route { loan, amt, .. } => (loan, amt),
+                    _ => return None,
+                };
                 let body = d.strip_prefix("0x")?.strip_prefix(s.e_mquote.as_str())?;
                 let deltas = decode_mquote(body)?;
                 // every other token must end >= where it started, else this round trip can't repay
@@ -584,6 +604,69 @@ fn multi_args(loan: &str, amt: u128, legs: &[Leg], go: Option<(&str, u128)>) -> 
         Some((pt, minp)) => format!("{}{}{}{}{}{}", w(off1), w(off2), wa(pt), w(minp), loans, steps),
         None => format!("{}{}{}{}", w(off1), w(off2), loans, steps),
     }
+}
+/// Steps for a learned route: the first leg sells exactly `amt`, every later leg sells its whole balance
+fn route_legs(legs: &[(Venue, String, String)], amt: u128) -> Vec<Leg<'_>> {
+    legs.iter().enumerate().map(|(i, (v, a, b))| Leg { v, tin: a, tout: b, amount_in: if i == 0 { amt } else { 0 } }).collect()
+}
+/// One route from learned_routes.json
+#[derive(Clone)]
+struct Route {
+    name: String,
+    loan: String,
+    amt: u128,
+    legs: Vec<(Venue, String, String)>,
+}
+/// learned_routes.json (ROUTES_FILE, written by learner.py), re-read whenever the file changes
+struct RouteSrc {
+    file: Option<String>,
+    mtime: Option<std::time::SystemTime>,
+    routes: Vec<Route>,
+}
+impl RouteSrc {
+    fn new() -> Self {
+        let file = env::var("ROUTES_FILE").ok().filter(|f| !f.trim().is_empty());
+        let mut r = RouteSrc { file, mtime: None, routes: Vec::new() };
+        r.reload();
+        r
+    }
+    fn reload(&mut self) {
+        let Some(f) = &self.file else { return };
+        let Ok(m) = std::fs::metadata(f).and_then(|m| m.modified()) else { return };
+        if Some(m) == self.mtime {
+            return;
+        }
+        self.mtime = Some(m);
+        let Ok(list) = std::fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Vec<Value>>(&t).map_err(|e| e.to_string())) else {
+            log(&format!("routes: {f} unreadable, keeping {} routes", self.routes.len()));
+            return;
+        };
+        self.routes = list.iter().filter_map(parse_route).collect();
+        log(&format!("routes: {} learned routes from {f}", self.routes.len()));
+    }
+}
+fn parse_route(e: &Value) -> Option<Route> {
+    let loan = e["loan"].as_str()?.to_lowercase();
+    let amt: u128 = e["seen_amount"].as_str()?.parse().ok()?;
+    let mut legs = Vec::new();
+    for l in e["legs"].as_array()? {
+        let dex = l["dex"].as_u64()?;
+        if dex > 6 {
+            return None;
+        }
+        let v = Venue {
+            name: l["name"].as_str().unwrap_or("pool").into(),
+            dex: dex as u8,
+            pool: l["pool"].as_str()?.to_lowercase(),
+            config: format!("{:0>64}", strip(l["config"].as_str()?).to_lowercase()),
+            native: l["native"].as_bool().unwrap_or(false),
+        };
+        legs.push((v, l["tin"].as_str()?.to_lowercase(), l["tout"].as_str()?.to_lowercase()));
+    }
+    if legs.len() < 2 || amt == 0 || legs[0].1 != loan || legs.last()?.2 != loan {
+        return None;
+    }
+    Some(Route { name: e["name"].as_str().unwrap_or("route").into(), loan, amt, legs })
 }
 /// Pools come from MULTI_POOLS_FILE (written by pools_dump.py with the tested scripts/alldex.py finder:
 /// Uni V2/V3/V4, Sushi V2/V3, Pancake V2/V3, Curve, Fluid, Ekubo, listed Balancer pools). Without the
@@ -782,7 +865,20 @@ fn multi_probes(m: &Multi, s: &Sels, prices: &HashMap<String, f64>, sizes: &[f64
 }
 /// Stage 2: exact round trips (borrow -> buy on x -> sell on y -> repay) for the TOP_BUY venues that
 /// paid most in stage 1, selling back on every other venue. Same idea as scripts/alldex.py.
-fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs: &[String], top_buy: usize) -> Vec<Job> {
+/// To save node requests, a round trip is quoted exactly only if stage 1 already says it can come
+/// near the trigger: stage 1 also sold the other token (same ETH size) on every venue, so
+/// back on y ~= got on x * (y's rate for other -> loan). Kept if that estimate >= min_pct - EST_MARGIN_PCT.
+fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs: &[String], top_buy: usize, min_pct: f64) -> Vec<Job> {
+    let margin = envf("EST_MARGIN_PCT", 0.25);
+    // (pair, token sold, ETH size) -> venue -> (got, sold): the rate for selling that token on that venue
+    let mut rate: HashMap<(usize, String, u64), HashMap<usize, (i128, u128)>> = HashMap::new();
+    for (p, d) in probes.iter().zip(revs) {
+        let Some(body) = d.strip_prefix("0x").and_then(|b| b.strip_prefix(s.e_mquote.as_str())) else { continue };
+        let got = decode_mquote(body).and_then(|q| q.into_iter().find(|(t, _)| *t == p.other).map(|x| x.1)).unwrap_or(0);
+        if got > 0 && p.amt > 0 {
+            rate.entry((p.pi, p.loan.clone(), p.eth.to_bits())).or_default().insert(p.vi, (got, p.amt));
+        }
+    }
     let mut groups: Vec<((usize, String, u128), Vec<(i128, usize)>)> = Vec::new();
     for (p, d) in probes.iter().zip(revs) {
         let key = (p.pi, p.loan.clone(), p.amt);
@@ -806,9 +902,15 @@ fn multi_round_trips(m: &Multi, contract: &str, s: &Sels, probes: &[Probe], revs
         let Some(probe) = probes.iter().find(|p| p.pi == pi && p.loan == loan && p.amt == amt) else { continue };
         let other = probe.other.clone();
         let (ls, os) = (&m.tokens[&loan].0, &m.tokens[&other].0);
-        for &(_, xi) in ranked.iter().take(top_buy) {
+        let back_rates = rate.get(&(pi, other.clone(), probe.eth.to_bits()));
+        for &(got_x, xi) in ranked.iter().take(top_buy) {
             for (yi, y) in pr.venues.iter().enumerate() {
                 if yi == xi {
+                    continue;
+                }
+                let Some(&(got_y, sold_y)) = back_rates.and_then(|r| r.get(&yi)) else { continue };
+                let est_pct = (got_x as f64 * got_y as f64 / sold_y as f64 / amt as f64 - 1.0) * 100.0;
+                if est_pct < min_pct - margin {
                     continue;
                 }
                 let x = &pr.venues[xi];
@@ -1146,6 +1248,7 @@ struct Shared {
     /// (day, gas lost today USD, pending block-mode tx: (hash, gas price, eth usd, sent at block))
     send: Mutex<(u64, f64, Option<(String, u128, f64, u64)>)>,
     trig: Mutex<TrigSrc>,
+    routes: Mutex<RouteSrc>,
 }
 impl Shared {
     /// Current trigger settings (checks trigger.py for edits at most every 3 s)
@@ -1175,10 +1278,31 @@ fn all_jobs(sh: &Shared, h: &Head, t: &Trig, only_multi: Option<&HashSet<usize>>
         if !probes.is_empty() {
             let from = sh.owners["Multi"].clone();
             let revs = quote(probes.iter().map(|p| (from.clone(), c.1.clone(), p.data.clone())).collect());
-            jobs.extend(multi_round_trips(m, &c.1, &sh.s, &probes, &revs, t.top_buy));
+            jobs.extend(multi_round_trips(m, &c.1, &sh.s, &probes, &revs, t.top_buy, t.min_pct));
         }
     }
     jobs
+}
+/// Quote jobs for learned routes, at the size the copied bot used, through our MultiTokenArb
+fn route_jobs(sh: &Shared, h: &Head, routes: &[Route]) -> Vec<Job> {
+    let Some(c) = sh.cfg.contracts.iter().find(|(p, _)| *p == "Multi") else { return Vec::new() };
+    routes
+        .iter()
+        .filter_map(|r| {
+            let unit = *h.prices.get(&r.loan)?; // loan token we can't price: skip
+            Some(Job {
+                pair: "Multi",
+                label: format!("learned: {} ({:.3} ETH of {})", r.name, r.amt as f64 * unit, sym(&r.loan)),
+                contract: c.1.clone(),
+                quote_data: format!("0x{}{}", sh.s.m_quote, multi_args(&r.loan, r.amt, &route_legs(&r.legs, r.amt), None)),
+                dec: Dec::Multi,
+                tok: Tok::Unit(unit),
+                go: Go::Route { loan: r.loan.clone(), amt: r.amt, legs: r.legs.clone() },
+                v3_idx: None,
+                multi_idx: None,
+            })
+        })
+        .collect()
 }
 /// Revert data of our call inside an eth_simulateV1 result ("" if their tx failed or nothing came back)
 fn sim_revert(r: &Value) -> (String, bool) {
@@ -1229,14 +1353,15 @@ fn v4_pool_id(a: &str, b: &str, v: &Venue) -> String {
 }
 /// MultiTokenArb pairs with a pool that traded in this block (one eth_getLogs). A gap only opens where
 /// a price just moved, so block mode quotes only these instead of all pools every block.
-fn moved_pairs(sh: &Shared, tag: &str) -> Result<HashSet<usize>, String> {
-    let Some(m) = &sh.multi else { return Ok(HashSet::new()) };
+/// Also returns the learned routes with a pool that traded in this block.
+fn moved_pairs(sh: &Shared, tag: &str, routes: &[Route]) -> Result<(HashSet<usize>, Vec<Route>), String> {
+    let empty = Multi { tokens: HashMap::new(), pairs: Vec::new(), price_pool: HashMap::new() };
+    let m = sh.multi.as_ref().unwrap_or(&empty);
     let mut addrs: Vec<String> = vec![V4_POOL_MANAGER.into(), EKUBO_CORE.into(), BAL_VAULT.into()];
-    for p in &m.pairs {
-        for v in &p.venues {
-            if !matches!(v.dex, 1 | 2 | 6) && !addrs.contains(&v.pool) {
-                addrs.push(v.pool.clone());
-            }
+    let venues = m.pairs.iter().flat_map(|p| p.venues.iter()).chain(routes.iter().flat_map(|r| r.legs.iter().map(|l| &l.0)));
+    for v in venues {
+        if !matches!(v.dex, 1 | 2 | 6) && !addrs.contains(&v.pool) {
+            addrs.push(v.pool.clone());
         }
     }
     let logs = sh.rpc.call("eth_getLogs", json!([{"fromBlock": tag, "toBlock": tag, "address": addrs}]))?;
@@ -1263,15 +1388,34 @@ fn moved_pairs(sh: &Shared, tag: &str) -> Result<HashSet<usize>, String> {
             out.insert(i);
         }
     }
-    Ok(out)
+    let hit = |v: &Venue, a: &str, b: &str| match v.dex {
+        1 => v4_ids.contains(&v4_pool_id(a, b, v)),
+        2 => hit_addr.contains(EKUBO_CORE),
+        6 => hit_addr.contains(BAL_VAULT),
+        _ => hit_addr.contains(&v.pool),
+    };
+    let moved_routes = routes.iter().filter(|r| r.legs.iter().any(|(v, a, b)| hit(v, a, b))).cloned().collect();
+    Ok((out, moved_routes))
 }
 // ---------------------------------------------------------------- block loop (morpho_watcher.py)
 fn block_loop(sh: Arc<Shared>) {
     let mut last = 0u64;
+    let mut seen = Instant::now() - Duration::from_secs(60);
     loop {
+        // Ethereum makes a block every 12 s: after one arrives, don't ask again for BLOCK_WAIT_MS
+        // (default 11 s), then every POLL_MS (default 1 s). Saves ~7,000 node requests an hour
+        // against polling twice a second.
+        let wait = Duration::from_millis(envf("BLOCK_WAIT_MS", 11000.0) as u64);
+        if seen.elapsed() < wait {
+            thread::sleep(wait - seen.elapsed());
+        }
+        let before = last;
         if let Err(e) = block_once(&sh, &mut last) {
             log(&format!("block: error {}", e.chars().take(200).collect::<String>()));
             thread::sleep(Duration::from_secs(2));
+        }
+        if last != before {
+            seen = Instant::now();
         }
     }
 }
@@ -1280,7 +1424,7 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     let t = sh.trig();
     let bn = hex_u128(&sh.rpc.call("eth_blockNumber", json!([]))?) as u64;
     if bn == *last {
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(envf("POLL_MS", 1000.0) as u64));
         return Ok(());
     }
     *last = bn;
@@ -1313,6 +1457,10 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         }
     }
 
+    if let Err(e) = sweep(sh, &h, &t, bn, &tag) {
+        log(&format!("sweep: {e}"));
+    }
+
     let runner = |items: Vec<(String, String, String)>| -> Vec<String> {
         let calls = items.iter().map(|(f, to, d)| ("eth_call", json!([{"from": f, "to": to, "data": d}, tag]))).collect();
         match sh.rpc.batch(calls) {
@@ -1324,8 +1472,14 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
         }
     };
     // only pairs whose pools traded this block (FULL_SCAN=1 quotes every pair every block)
-    let only = if env::var("FULL_SCAN").is_ok_and(|v| v == "1") { None } else { Some(moved_pairs(sh, &tag)?) };
-    if only.as_ref().is_some_and(|o| o.is_empty()) && sh.cfg.contracts.iter().all(|c| c.0 == "Multi") {
+    let routes = {
+        let mut g = sh.routes.lock().unwrap();
+        g.reload();
+        g.routes.clone()
+    };
+    let (moved, moved_routes) = moved_pairs(sh, &tag, &routes)?;
+    let only = if env::var("FULL_SCAN").is_ok_and(|v| v == "1") { None } else { Some(moved) };
+    if only.as_ref().is_some_and(|o| o.is_empty()) && moved_routes.is_empty() && sh.cfg.contracts.iter().all(|c| c.0 == "Multi") {
         return Ok(());
     }
     if cfg.verbose {
@@ -1333,7 +1487,8 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
             log(&format!("block {bn}: {} pairs moved: {}", o.len(), o.iter().map(|i| format!("{}/{}", m.tokens[&m.pairs[*i].a].0, m.tokens[&m.pairs[*i].b].0)).collect::<Vec<_>>().join(", ")));
         }
     }
-    let jobs = all_jobs(sh, &h, &t, only.as_ref(), &runner);
+    let mut jobs = all_jobs(sh, &h, &t, only.as_ref(), &runner);
+    jobs.extend(route_jobs(sh, &h, &moved_routes));
     let resps = sh.rpc.batch(jobs.iter().map(|j| ("eth_call", json!([{"from": sh.owners[j.pair], "to": j.contract, "data": j.quote_data}, tag]))).collect())?;
     let mut best: Option<(usize, u128, u128, f64, f64, f64)> = None; // job, loan, back, net, loan_eth, gas_eth
     let mut closest: Option<(usize, f64, f64)> = None;
@@ -1415,6 +1570,45 @@ fn block_once(sh: &Shared, last: &mut u64) -> Result<(), String> {
     let hash = hash.as_str().unwrap_or("").to_string();
     log(&format!("SENT {hash} go() on {} minProfit {minp}", j.contract));
     st.2 = Some((hash, h.base + prio, h.usd, bn));
+    Ok(())
+}
+
+/// Profit sweep (live only): MultiTokenArb pays profits to the owner (hot) wallet. Every SWEEP_EVERY_BLOCKS
+/// (25, ~5 min) read the hot wallet's balance of every MultiTokenArb token in one batch; the first one
+/// worth >= SWEEP_MIN_USD ($5) is sent whole to TREASURY as a private tx. Native ETH is never swept: it
+/// pays gas. Nothing is sent while another of our txs is pending.
+fn sweep(sh: &Shared, h: &Head, t: &Trig, bn: u64, tag: &str) -> Result<(), String> {
+    let Ok(tre) = env::var("TREASURY").map(|v| v.trim().to_lowercase()) else { return Ok(()) };
+    let (Some(key), Some(m)) = (&sh.key, &sh.multi) else { return Ok(()) };
+    if bn % (envf("SWEEP_EVERY_BLOCKS", 25.0).max(1.0) as u64) != 0 {
+        return Ok(());
+    }
+    if tre.len() != 42 || !tre.starts_with("0x") || hex::decode(&tre[2..]).is_err() {
+        return Err(format!("TREASURY {tre} is not an address, not sweeping"));
+    }
+    let mut st = sh.send.lock().unwrap();
+    if st.2.is_some() {
+        return Ok(());
+    }
+    let owner = addr_of(key);
+    let toks: Vec<&String> = m.tokens.keys().collect();
+    let r = sh.rpc.batch(toks.iter().map(|tk| ("eth_call", json!([{"to": tk, "data": format!("0x70a08231{}", wa(&owner))}, tag]))).collect())?;
+    let min_usd = envf("SWEEP_MIN_USD", 5.0);
+    let Some((tok, bal, usd)) = toks.iter().zip(&r).find_map(|(tk, x)| {
+        let bal = hex_u128(&x["result"]);
+        let usd = bal as f64 * h.prices.get(*tk).copied().unwrap_or(0.0) * h.usd;
+        (bal > 0 && usd >= min_usd).then(|| ((*tk).clone(), bal, usd))
+    }) else {
+        return Ok(());
+    };
+    let data = format!("0xa9059cbb{}{}", wa(&tre), w(bal));
+    let gas = hex_u128(&sh.rpc.call("eth_estimateGas", json!([{"from": owner, "to": tok, "data": data}, tag]))?);
+    let nonce = hex_u128(&sh.rpc.call("eth_getTransactionCount", json!([owner, "pending"]))?);
+    let raw = sign_1559(key, sh.chain_id, nonce, t.prio_wei, h.base * 2 + t.prio_wei, gas * 12 / 10, &tok, &data);
+    let hash = sh.rpc.call_at(&sh.cfg.send_rpc, "eth_sendRawTransaction", json!([raw]))?;
+    let hash = hash.as_str().unwrap_or("").to_string();
+    log(&format!("SWEEP {hash}: {} {} (${usd:.2}) from {owner} to treasury {tre}", bal, m.tokens[&tok].0));
+    st.2 = Some((hash, h.base + t.prio_wei, h.usd, bn));
     Ok(())
 }
 
@@ -1773,7 +1967,7 @@ fn main() {
         auth: random_key(),
         chain_id,
         send: Mutex::new((today(), 0.0, None)),
-        trig: Mutex::new(trig),
+        trig: Mutex::new(trig), routes: Mutex::new(RouteSrc::new()),
     });
     match mode.as_str() {
         "block" => block_loop(sh),
@@ -1848,7 +2042,7 @@ mod tests {
         let pr = rpc.batch(probes.iter().map(|p| call(&p.data)).collect()).unwrap();
         let revs: Vec<String> = pr.iter().map(|r| revert_data(r).unwrap_or_default()).collect();
         println!("stage 1: {} one-leg quotes", probes.len());
-        let jobs = multi_round_trips(&m, fake, &s, &probes, &revs, t.top_buy);
+        let jobs = multi_round_trips(&m, fake, &s, &probes, &revs, t.top_buy, -100.0); // -100 = no pre-filter: quote every round trip
         let resps = rpc.batch(jobs.iter().map(|j| call(&j.quote_data)).collect()).unwrap();
         let mut ok = 0;
         for (j, r) in jobs.iter().zip(&resps) {
@@ -1901,6 +2095,53 @@ mod tests {
     fn hides_keys() {
         assert_eq!(hide("https://x.chainstack.com/abc123: status code 429"), "https://x.chainstack.com/<hidden> status code 429");
         assert_eq!(hide("wss://h.io/k/v ok https://plain.org"), "wss://h.io/<hidden> ok https://plain.org");
+    }
+    #[test]
+    fn learned_route_parses_and_encodes() {
+        let e = json!({"name": "WETH -> USDC -> WETH", "loan": WETH, "seen_amount": "1000000000000000000", "legs": [
+            {"name": "V3 a", "dex": 0, "pool": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", "config": "0x00", "native": false, "tin": WETH, "tout": USDC},
+            {"name": "V2 b", "dex": 3, "pool": "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc", "config": format!("0x{}", w(3000)), "native": false, "tin": USDC, "tout": WETH}]});
+        let r = parse_route(&e).unwrap();
+        assert_eq!((r.loan.as_str(), r.amt, r.legs.len()), (WETH, 1_000_000_000_000_000_000, 2));
+        // same calldata as a hand-built two-leg Multi round trip
+        let l = route_legs(&r.legs, r.amt);
+        let hand = [Leg { v: &r.legs[0].0, tin: WETH, tout: USDC, amount_in: r.amt }, Leg { v: &r.legs[1].0, tin: USDC, tout: WETH, amount_in: 0 }];
+        assert_eq!(multi_args(WETH, r.amt, &l, None), multi_args(WETH, r.amt, &hand, None));
+        // a route that does not end in the loan token, or has an unknown exchange, is refused
+        let mut bad = e.clone();
+        bad["legs"][1]["tout"] = json!(USDT);
+        assert!(parse_route(&bad).is_none());
+        let mut bad = e.clone();
+        bad["legs"][0]["dex"] = json!(9);
+        assert!(parse_route(&bad).is_none());
+    }
+    /// RPC_URL=.. MTA_RUNTIME=mta_runtime.hex ROUTES_FILE=learned_routes.json cargo test --release live_routes -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_routes() {
+        let rpc = Rpc::new(&env::var("RPC_URL").unwrap());
+        let code = std::fs::read_to_string(env::var("MTA_RUNTIME").unwrap()).unwrap();
+        let s = sels();
+        let src = RouteSrc::new();
+        let bn = hex_u128(&rpc.call("eth_blockNumber", json!([])).unwrap()) as u64;
+        let tag = format!("0x{bn:x}");
+        let fake = "0x00000000000000000000000000000000000a4b1e";
+        let calls = src.routes.iter().map(|r| ("eth_call", json!([{"to": fake, "data": format!("0x{}{}", s.m_quote, multi_args(&r.loan, r.amt, &route_legs(&r.legs, r.amt), None))}, tag, {fake: {"code": code.trim()}}]))).collect();
+        let rs = rpc.batch(calls).unwrap();
+        let mut ok = 0;
+        for (r, x) in src.routes.iter().zip(&rs) {
+            let d = revert_data(x).unwrap_or_default();
+            let job = Job { pair: "Multi", label: r.name.clone(), contract: fake.into(), quote_data: String::new(), dec: Dec::Multi, tok: Tok::Unit(1.0), go: Go::Route { loan: r.loan.clone(), amt: r.amt, legs: r.legs.clone() }, v3_idx: None, multi_idx: None };
+            match job.decode(&s, &d) {
+                Some((loan, back)) => {
+                    ok += 1;
+                    println!("{:90} {:+.4}% of the loan now", r.name, (back as f64 / loan as f64 - 1.0) * 100.0);
+                }
+                None => println!("{:90} no quote: {}", r.name, &d.chars().take(80).collect::<String>()),
+            }
+        }
+        println!("block {bn}: {ok}/{} learned routes quoted through MultiTokenArb", src.routes.len());
+        assert!(src.routes.is_empty() || ok > 0);
     }
     #[test]
     fn trigger_json() {

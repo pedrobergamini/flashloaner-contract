@@ -25,7 +25,7 @@ LOSS_CAP_USD = 500
 PRIORITY_GWEI = 1
 
 # Flash-loan sizes to test, in ETH value of the borrowed token (each pair, both directions).
-SIZES_ETH = [1, 10]
+SIZES_ETH = [1]          # one size keeps node use low; add 10 back for bigger trades
 
 # How many of the best "buy" pools per pair get the full round-trip check every block.
 TOP_BUY = 3
