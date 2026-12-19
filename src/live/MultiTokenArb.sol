@@ -99,9 +99,11 @@ interface IPoolManager {
 }
 
 contract MultiTokenArb {
-    address public constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    /// WETH and the Uni V4 PoolManager differ per chain; set once at deploy from block.chainid.
+    /// Morpho, Ekubo core and the Balancer V2 vault have the same address on Ethereum and Base.
+    address public immutable WETH;
     address public constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
-    address public constant V4_POOL_MANAGER = 0x000000000004444c5dc75cB358380D2e3dE08A90;
+    address public immutable V4_POOL_MANAGER;
     address public constant EKUBO_CORE = 0x00000000000014aA86C5d3c41765bb24e11bd701;
     /// Fluid's name for native ETH.
     address constant FLUID_ETH = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
@@ -171,8 +173,19 @@ contract MultiTokenArb {
     /// Thrown on purpose by quote(): per token, what it ends with minus (start + borrowed).
     error Quote(address[] tokens, int256[] deltas);
 
+    error UnknownChain(uint256 chainId);
+
     constructor() {
         owner = msg.sender;
+        if (block.chainid == 1) {
+            WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+            V4_POOL_MANAGER = 0x000000000004444c5dc75cB358380D2e3dE08A90;
+        } else if (block.chainid == 8453) {
+            WETH = 0x4200000000000000000000000000000000000006;
+            V4_POOL_MANAGER = 0x498581fF718922c3f8e6A244956aF099B2652b2b;
+        } else {
+            revert UnknownChain(block.chainid);
+        }
     }
 
     receive() external payable {}
