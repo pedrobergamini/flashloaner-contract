@@ -398,6 +398,7 @@ def main():
                            for j in jobs])
 
             best = None
+            closest = None  # best result this block even if under the rule, so misses are visible
             for j, r in zip(jobs, resps):
                 d = revert_data(r)
                 q = j.decode(d)
@@ -432,6 +433,8 @@ def main():
                         net_eth = gross - gas_eth
                         loan_eth = q["loan_wbtc"] / 1e8 * btc_eth + q["loan_weth"] / 1e18
                 pct = 100 * net_eth / loan_eth if loan_eth else 0
+                if closest is None or pct > closest[1]:
+                    closest = (j, pct, net_eth)
                 if net_eth > 0 or os.environ.get("VERBOSE"):
                     log(f"#{bn} {j.pair:10} {j.label:45} gross {gross:+.6f} ETH  gas {gas_eth:.6f}  "
                         f"net {net_eth:+.6f} ETH (${net_eth * usd:+.2f}, {pct:+.3f}%)")
@@ -440,8 +443,10 @@ def main():
 
             if best is None:
                 if bn % 25 == 0:
+                    near = (f"closest: {closest[0].pair} {closest[0].label} net {closest[2]:+.6f} ETH "
+                            f"(${closest[2] * usd:+.2f}, {closest[1]:+.3f}%)") if closest else "no quotes answered"
                     log(f"#{bn} no trade >= {MIN_PROFIT_PCT}% (ETH ${usd:,.0f}, WBTC {btc_eth:.4f} ETH, "
-                        f"base fee {base_fee / 1e9:.3f} gwei, {len(jobs)} quotes)")
+                        f"base fee {base_fee / 1e9:.3f} gwei, {len(jobs)} quotes); {near}")
                 continue
 
             j, q, net_eth, loan_eth, gas_eth = best
