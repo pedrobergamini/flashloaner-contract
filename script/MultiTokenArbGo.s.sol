@@ -19,9 +19,11 @@ import "../src/live/MultiTokenArb.sol";
 ///       "config": "0x0000000000000000000000000000000000000000000000000000000000000000" }
 ///   ]
 /// }
-/// dex: 0 Uni V3, 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi, 4 Fluid. amountIn "0" = sell the whole balance.
+/// dex: 0 Uni V3 (+Sushi/Pancake V3), 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi/Pancake V2, 4 Fluid, 5 Curve, 6 Balancer V2.
+///      amountIn "0" = sell the whole balance.
 /// config: Uni V4 = fee | (tickSpacing << 24) with hooks address in "pool"; Ekubo = pool config;
-///         Uni V2 = fee in millionths (0 = 0.3%); Uni V3 and Fluid = 0.
+///         Uni V2 = fee in millionths (0 = 0.3%); Uni V3 and Fluid = 0;
+///         Curve = i | (j << 8) | (kind << 16), kind 0 = int128 pools, 1 = uint256 (crypto) pools; Balancer V2 = poolId.
 /// native: true when the pool trades native ETH (Uni V4 / Ekubo / Fluid ETH pools); use WETH as the token.
 ///
 /// Pools the copied bot (0xb4Ef300b1139d1dC313B29D2F19970b10A63BFC8) used in tx

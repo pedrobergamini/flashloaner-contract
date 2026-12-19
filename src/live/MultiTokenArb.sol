@@ -10,6 +10,8 @@ pragma solidity 0.8.26;
 ///   Uni V3      any pool address (also Sushi V3 / Pancake V3 pools; same callback)
 ///   Uni V2      any pair address (also SushiSwap V2 pairs)
 ///   Fluid DEX   any Fluid pool address (swapIn)
+///   Curve       any Curve pool address (exchange; stableswap int128 or crypto uint256 indexes)
+///   Balancer V2 Vault 0xBA12222222228d8Ba445958a75a0704d566BF2C8 (swap by poolId)
 /// TOKENS (any ERC20 works; these are the ones the copied bot trades)
 ///   WETH  0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2   USDC  0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
 ///   USDT  0xdAC17F958D2ee523a2206206994597C13D831ec7   cbBTC 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf
@@ -18,7 +20,8 @@ pragma solidity 0.8.26;
 
 /// Copy of the multi-leg bot at 0xb4Ef300b1139d1dC313B29D2F19970b10A63BFC8: one transaction that
 ///   1. flash-borrows one or more tokens from Morpho (0 fee),
-///   2. runs any list of swaps across Uni V4, Ekubo, Uni V3, Uni V2/Sushi and Fluid,
+///   2. runs any list of swaps across Uni V4, Ekubo, Uni V3 (+Sushi/Pancake V3), Uni V2/Sushi, Fluid,
+///      Curve and Balancer V2,
 ///   3. repays every loan and sends what is left to the owner.
 /// It reverts (only gas is spent) unless EVERY token ends with at least what it started with plus
 /// what was borrowed, AND the profit token gained at least minProfit (and more than 0).
@@ -55,6 +58,22 @@ interface IFluidDex {
         external
         payable
         returns (uint256 amountOut);
+}
+
+struct SingleSwap {
+    bytes32 poolId;
+    uint8 kind;
+    address assetIn;
+    address assetOut;
+    uint256 amount;
+    bytes userData;
+}
+
+struct FundManagement {
+    address sender;
+    bool fromInternalBalance;
+    address payable recipient;
+    bool toInternalBalance;
 }
 
 struct PoolKey {
@@ -97,6 +116,9 @@ contract MultiTokenArb {
     uint8 public constant DEX_EKUBO = 2;
     uint8 public constant DEX_UNI_V2 = 3;
     uint8 public constant DEX_FLUID = 4;
+    uint8 public constant DEX_CURVE = 5;
+    uint8 public constant DEX_BALANCER_V2 = 6;
+    address public constant BALANCER_V2_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
 
     /// One token to flash-borrow. (Fields in alphabetical order so the script can read them from JSON.)
     struct Loan {
@@ -112,8 +134,11 @@ contract MultiTokenArb {
         ///   Ekubo:  the pool's 32-byte config (fee, tick spacing, extension)
         ///   Uni V2: fee in millionths (0 = 3000 = 0.3%)
         ///   Uni V3, Fluid: unused (0)
+        ///   Curve:  i | (j << 8) | (kind << 16); kind 0 = exchange(int128,int128,..) (stableswap),
+        ///           kind 1 = exchange(uint256,uint256,..) (crypto pools). i/j = coin indexes in the pool.
+        ///   Balancer V2: the 32-byte poolId
         bytes32 config;
-        uint8 dex; // 0 Uni V3, 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi, 4 Fluid
+        uint8 dex; // 0 Uni V3, 1 Uni V4, 2 Ekubo, 3 Uni V2/Sushi, 4 Fluid, 5 Curve, 6 Balancer V2
         uint256 minOut; // revert if this step gives less (0 = no limit; the final profit check still applies)
         bool native; // the pool holds native ETH instead of WETH (contract wraps/unwraps for you)
         address pool; // Uni V3 pool / V2 pair / Fluid pool address; Uni V4 hooks address; Ekubo: unused
@@ -261,6 +286,10 @@ contract MultiTokenArb {
             address fOut = ethOut ? FLUID_ETH : s.tokenOut;
             if (!ethIn) _approveIfNeeded(s.tokenIn, s.pool, amountIn);
             IFluidDex(s.pool).swapIn{value: ethIn ? amountIn : 0}(fIn < fOut, amountIn, 0, address(this));
+        } else if (s.dex == DEX_CURVE) {
+            _curve(s.pool, uint256(s.config), s.tokenIn, amountIn, ethIn);
+        } else if (s.dex == DEX_BALANCER_V2) {
+            _balancerV2(s.config, ethIn ? address(0) : s.tokenIn, ethOut ? address(0) : s.tokenOut, amountIn);
         } else {
             revert BadDex(s.dex);
         }
@@ -305,6 +334,39 @@ contract MultiTokenArb {
         if (msg.sender != pool || pool == address(0)) revert BadCaller();
         _transfer(tIn, pool, uint256(d0 > 0 ? d0 : d1));
     }
+
+    // --- Curve (any pool). ETH pools: set native = true; the coin index of ETH is passed as is.
+
+    function _curve(address pool, uint256 cfg, address tIn, uint256 amountIn, bool ethIn) private {
+        uint256 i = cfg & 0xff;
+        uint256 j = (cfg >> 8) & 0xff;
+        uint256 kind = (cfg >> 16) & 0xff;
+        if (!ethIn) _approveIfNeeded(tIn, pool, amountIn);
+        bytes memory data = kind == 0
+            ? abi.encodeWithSelector(0x3df02124, int128(int256(i)), int128(int256(j)), amountIn, uint256(0))
+            : abi.encodeWithSelector(0x5b41b908, i, j, amountIn, uint256(0));
+        (bool ok, bytes memory ret) = pool.call{value: ethIn ? amountIn : 0}(data);
+        if (!ok) _bubble(ret);
+    }
+
+    // --- Balancer V2 (Vault 0xBA12222222228d8Ba445958a75a0704d566BF2C8), ETH = address(0)
+
+    function _balancerV2(bytes32 poolId, address aIn, address aOut, uint256 amountIn) private {
+        if (aIn != address(0)) _approveIfNeeded(aIn, BALANCER_V2_VAULT, amountIn);
+        // swap(SingleSwap(poolId, GIVEN_IN, assetIn, assetOut, amount, ""), FundManagement(this, false, this, false), limit 0, deadline max)
+        (bool ok, bytes memory ret) = BALANCER_V2_VAULT.call{value: aIn == address(0) ? amountIn : 0}(
+            abi.encodeWithSelector(
+                0x52bbbe29,
+                SingleSwap(poolId, 0, aIn, aOut, amountIn, ""),
+                FundManagement(address(this), false, payable(address(this)), false),
+                uint256(0),
+                type(uint256).max
+            )
+        );
+        if (!ok) _bubble(ret);
+    }
+
+
 
     // --- Uni V2 / SushiSwap V2
 
@@ -383,39 +445,50 @@ contract MultiTokenArb {
             config := calldataload(100)
             amount := calldataload(132)
         }
-        (address t0, address t1) = pIn < pOut ? (pIn, pOut) : (pOut, pIn);
-        bool inIsToken1 = pIn == t1;
+        (uint128 paid, uint128 got) = _ekuboSwap(pIn, pOut, config, amount);
+        _ekuboSettle(pIn, pOut, amount, paid, got);
+    }
 
+    /// Runs the swap inside the lock. Returns what we owe the pool and what we receive.
+    function _ekuboSwap(address pIn, address pOut, bytes32 config, uint256 amount)
+        private
+        returns (uint128 paid, uint128 got)
+    {
+        bool inIsToken1 = pIn > pOut;
         // params: (sqrtRatioLimit << 160) | (amount << 32) | (isToken1 << 31) | skipAhead
         bytes32 params = inIsToken1
             ? bytes32((uint256(EKUBO_MAX_SQRT_RATIO) << 160) | (uint256(uint128(amount)) << 32) | (uint256(1) << 31))
             : bytes32((uint256(EKUBO_MIN_SQRT_RATIO) << 160) | (uint256(uint128(amount)) << 32));
-
+        (address t0, address t1) = inIsToken1 ? (pOut, pIn) : (pIn, pOut);
         // swap_6269342730 (selector 0x00000000): poolKey (token0, token1, config) + params.
         (bool ok, bytes memory ret) = EKUBO_CORE.call{value: pIn == address(0) ? amount : 0}(
             abi.encodePacked(bytes4(0x00000000), uint256(uint160(t0)), uint256(uint160(t1)), config, params)
         );
         if (!ok) _bubble(ret);
-
-        bytes32 update = abi.decode(ret, (bytes32));
-        int128 delta0 = int128(int256(uint256(update) >> 128)); // + into pool, - out of pool
-        int128 delta1 = int128(int256(uint256(update)));
+        uint256 update = uint256(abi.decode(ret, (bytes32)));
+        int128 delta0 = int128(int256(update >> 128)); // + into pool, - out of pool
+        int128 delta1 = int128(int256(update));
         (int128 dIn, int128 dOut) = inIsToken1 ? (delta1, delta0) : (delta0, delta1);
+        paid = uint128(dIn);
+        got = uint128(-dOut);
+    }
 
-        bytes memory w = abi.encodePacked(bytes4(0x3ccfd60b), pOut, address(this), uint128(-dOut)); // withdraw()
+    /// Pays the pool and withdraws what we bought (plus unspent ETH when paying in ETH).
+    function _ekuboSettle(address pIn, address pOut, uint256 amount, uint128 paid, uint128 got) private {
+        bytes memory w = abi.encodePacked(bytes4(0x3ccfd60b), pOut, address(this), got); // withdraw()
         if (pIn == address(0)) {
             // ETH was sent as value; withdraw what the pool did not take.
-            uint128 ethBack = uint128(amount) - uint128(dIn);
+            uint128 ethBack = uint128(amount) - paid;
             if (ethBack > 0) w = abi.encodePacked(w, address(0), address(this), ethBack);
         } else {
             // startPayments -> transfer -> completePayments
-            (ok, ret) = EKUBO_CORE.call(abi.encodePacked(bytes4(0xf9b6a796), uint256(uint160(pIn))));
-            if (!ok) _bubble(ret);
-            _transfer(pIn, EKUBO_CORE, uint128(dIn));
-            (ok, ret) = EKUBO_CORE.call(abi.encodePacked(bytes4(0x12e103f1), uint256(uint160(pIn))));
-            if (!ok) _bubble(ret);
+            (bool ok1, bytes memory r1) = EKUBO_CORE.call(abi.encodePacked(bytes4(0xf9b6a796), uint256(uint160(pIn))));
+            if (!ok1) _bubble(r1);
+            _transfer(pIn, EKUBO_CORE, paid);
+            (ok1, r1) = EKUBO_CORE.call(abi.encodePacked(bytes4(0x12e103f1), uint256(uint160(pIn))));
+            if (!ok1) _bubble(r1);
         }
-        (ok, ret) = EKUBO_CORE.call(w);
+        (bool ok, bytes memory ret) = EKUBO_CORE.call(w);
         if (!ok) _bubble(ret);
     }
 

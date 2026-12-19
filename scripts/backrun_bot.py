@@ -12,7 +12,11 @@ other bots have already closed the gap in that same block. This bot watches the 
      we never put anything in front of it.
   4. If the bundle doesn't land, nothing is mined and nothing is paid.
 
-Pairs (same deployed contracts and env vars as morpho_watcher.py):
+ALL EXCHANGES (recommended): set MTA_CONTRACT to your deployed MultiTokenArb. Then every pair in
+scripts/alldex.py (the live bots' pairs) is checked on every exchange (Uniswap V2/V3/V4, Sushi V2/V3,
+Pancake V2/V3, Curve, Fluid, Ekubo, listed Balancer pools), both directions, right after the pending swap.
+
+Older single-pair contracts (used only when MTA_CONTRACT is not set):
   wstETH   WSTETH_CONTRACT   Ekubo ETH/wstETH pool id
                              0xb89fdd4fd0d3c76a4fd33d668df345c590e66a33a38d33d1a5fce19b441f31a1
                              vs Uniswap V3 wstETH/WETH 0.05% 0xd340b57aacdd10f96fc1cf10e15921936f41e29c
@@ -190,7 +194,47 @@ def send_bundle(txs, block):
     return results
 
 
+MTA = (os.environ.get("MTA_CONTRACT") or "").lower()
+if MTA:
+    import all_dex_watcher as W  # noqa: E402
+    import alldex as ad  # noqa: E402
+
+
+def simulate_many(victim, objs, tag, chunk=400):
+    """[victim, call_1 .. call_n] in one simulated block per chunk. Quote calls always revert, so they
+    change nothing and every one of them sees the state right after the victim's swap."""
+    out = []
+    for i in range(0, len(objs), chunk):
+        part = objs[i:i + chunk]
+        calls = [as_call(victim)] + [{"from": o["from"], "to": o["to"], "input": o["data"]} for o in part]
+        r = mw.batch([("eth_simulateV1", [{"blockStateCalls": [{"calls": calls}], "validation": False}, tag])])[0]
+        try:
+            res = r["result"][0]["calls"]
+        except (KeyError, IndexError, TypeError):
+            out.extend([None] * len(part))
+            continue
+        if res[0].get("status") != "0x1":
+            return None  # their tx fails on its own; nothing to back-run
+        for c in res[1:]:
+            d = c.get("returnData")
+            if (not d or d == "0x") and isinstance(c.get("error"), dict):
+                d = c["error"].get("data")
+            out.append(d)
+    return out
+
+
+def mta_touched(venues, data):
+    data = (data or "").lower()
+    hit = {}
+    for (a, b), vs in venues.items():
+        if (a[2:] in data and b[2:] in data) or any(v.pool != ad.ZERO and v.pool[2:] in data for v in vs):
+            hit[(a, b)] = vs
+    return hit
+
+
 def main():
+    if MTA:
+        return main_mta()
     owners = {}
     for pair, c in mw.CONTRACTS.items():
         if c and pair != "WBTC/WETH":
@@ -326,6 +370,113 @@ def main():
             for blk in (state["bn"] + 1, state["bn"] + 2):
                 res = send_bundle([raw_victim, raw_ours], blk)
                 log(f"bundle for block {blk}: " + "; ".join(f"{u.split('//')[1]}: {r[:60]}" for u, r in res.items()))
+            stats["sent"] += 1
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            log(f"error: {e}")
+            try:
+                ws.close()
+            except Exception:
+                pass
+            ws = None
+            time.sleep(1)
+
+
+def main_mta():
+    owner, dec, venues = W.setup()
+    acct = None
+    if AUTO_EXECUTE:
+        import getpass
+        pk = os.environ.get("PRIVATE_KEY") or getpass.getpass("Owner wallet private key (hidden): ")
+        acct = Account.from_key(pk.strip())
+        if acct.address.lower() != owner.lower():
+            sys.exit(f"key {acct.address} is not the MultiTokenArb owner {owner}")
+        log(f"LIVE: bundles [their tx, our go()] from {acct.address} to {len(BUILDER_URLS)} builders")
+    else:
+        log("DRY RUN: prints the bundles it would send, sends nothing (AUTO_EXECUTE=true to send)")
+    log(f"rule: net after gas and tip >= {W.MIN_PROFIT_PCT}% of loan and >= ${W.MIN_PROFIT_USD:g}; both directions")
+    chain_id = int(mw.rpc("eth_chainId", []), 16)
+    seen, stats, ws = set(), {"pending": 0, "matched": 0, "sent": 0}, None
+    st = {"bn": 0, "t": 0.0}
+
+    def refresh():
+        if time.time() - st["t"] < 1:
+            return
+        head = mw.batch([("eth_getBlockByNumber", ["latest", False]),
+                         ("eth_call", [{"to": mw.UNI_V3_WBTC_WETH_005, "data": "0x" + mw.S_SLOT0}, "latest"]),
+                         ("eth_call", [{"to": mw.UNI_V3_USDC_WETH_005, "data": "0x" + mw.S_SLOT0}, "latest"])])
+        b = head[0]["result"]
+        bn = int(b["number"], 16)
+        if bn != st["bn"] and bn % 25 == 0:
+            log(f"#{bn} mempool txs {stats['pending']}, on our pairs/pools {stats['matched']}, bundles {stats['sent']}")
+        st.update(bn=bn, base=int(b["baseFeePerGas"], 16), t=time.time(),
+                  btc=mw.wbtc_in_eth(mw.sqrt_price(head[1])), usd=mw.eth_usd(mw.sqrt_price(head[2])))
+        st["eth_per"] = {ad.WETH: 1.0, **{t: 1 / st["usd"] for t in W.STABLES}, **{t: st["btc"] for t in W.BTCS}}
+        # ETH price of the other tokens (wstETH, weETH ...) from this block's quotes
+        W.scan(hex(bn), owner, dec, {k: v for k, v in venues.items() if ad.WETH in k}, st["usd"], st["btc"],
+               st["eth_per"]) if len(st["eth_per"]) < len(dec) else None
+        if len(seen) > 200_000:
+            seen.clear()
+
+    while True:
+        try:
+            if ws is None:
+                ws = create_connection(WS_URL, timeout=30)
+                ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_subscribe",
+                                    "params": ["newPendingTransactions", True]}))
+                log(f"subscribed to mempool on {WS_URL}: {ws.recv()[:120]}")
+            msg = json.loads(ws.recv())
+            tx = msg.get("params", {}).get("result")
+            if tx is None:
+                continue
+            if isinstance(tx, str):
+                tx = mw.rpc("eth_getTransactionByHash", [tx])
+                if not tx:
+                    continue
+            h = tx["hash"]
+            if h in seen:
+                continue
+            seen.add(h)
+            stats["pending"] += 1
+            if acct and tx["from"].lower() == acct.address.lower():
+                continue
+            hit = mta_touched(venues, tx.get("input") or tx.get("data"))
+            if not hit:
+                continue
+            stats["matched"] += 1
+            refresh()
+            t0 = time.time()
+            tag = hex(st["bn"])
+            res = W.scan(tag, owner, dec, hit, st["usd"], st["btc"], dict(st["eth_per"]),
+                         calls_fn=lambda objs: simulate_many(tx, objs, tag) or [None] * len(objs))
+            next_base = st["base"] * 1125 // 1000
+            gas_eth = W.GAS_GUESS * (next_base + mw.PRIORITY_WEI) / 1e18
+            best, _ = W.pick(res, gas_eth, st["usd"], st["eth_per"], dec, f"after {h[:12]}")
+            if best is None:
+                continue
+            net, pct, loan, amt, x, y, steps, gas_eth, tip, loan_eth = best
+            log(f"BACK-RUN {h}: loan {amt / 10 ** dec[loan]:g} {loan} buy {x.where()} sell {y.where()} "
+                f"keep {net:+.6f} ETH (${net * st['usd']:+.2f}) tip {tip:.6f} ETH, found in {int((time.time() - t0) * 1000)} ms")
+            if not acct:
+                continue
+            raw_victim = mw.rpc("eth_getRawTransactionByHash", [h])
+            if not raw_victim:
+                log("their tx already left the mempool, skipping")
+                continue
+            unit = st["eth_per"][loan] / 10 ** dec[loan]
+            min_profit = int((loan_eth * W.MIN_PROFIT_PCT / 100 + gas_eth + tip) / unit)
+            gas_limit = int(W.GAS_GUESS * 1.2)
+            prio = mw.PRIORITY_WEI + int(tip * 1e18 / gas_limit)
+            nonce = int(mw.rpc("eth_getTransactionCount", [acct.address, "latest"]), 16)
+            ours = acct.sign_transaction({"chainId": chain_id, "nonce": nonce, "to": MTA,
+                                          "data": ad.go_data(loan, amt, steps, min_profit), "value": 0,
+                                          "gas": gas_limit, "maxFeePerGas": next_base + prio,
+                                          "maxPriorityFeePerGas": prio, "type": 2})
+            raw_ours = "0x" + bytes(ours.raw_transaction).hex()
+            for blk in (st["bn"] + 1, st["bn"] + 2):
+                r = send_bundle([raw_victim, raw_ours], blk)
+                log(f"bundle for block {blk}: " + "; ".join(f"{u.split('//')[1]}: {v[:60]}" for u, v in r.items()))
             stats["sent"] += 1
         except KeyboardInterrupt:
             raise
