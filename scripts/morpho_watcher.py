@@ -43,6 +43,7 @@ Optional env:
   CBBTC_SIZES_BTC     default 0.05,0.25,1,3
   WBTCWETH_SIZES_BTC  default 0.05,0.25,0.45,1   (WETH leg = same value at the Uni V3 0.05% price)
   POLL_SECONDS        default 1
+  PENDING_BLOCKS      default 25 (a sent tx with no receipt after this many blocks counts as dropped)
 """
 import json, os, sys, time, urllib.request
 from datetime import datetime, timezone
@@ -60,6 +61,7 @@ MIN_PROFIT_PCT = float(os.environ.get("MIN_PROFIT_PCT") or 0.3)
 DAILY_LOSS_CAP_USD = float(os.environ.get("DAILY_LOSS_CAP_USD") or 500)
 PRIORITY_WEI = int(float(os.environ.get("PRIORITY_GWEI") or 1) * 1e9)
 POLL = float(os.environ.get("POLL_SECONDS") or 1)
+PENDING_BLOCKS = int(os.environ.get("PENDING_BLOCKS") or 25)
 
 
 def _floats(name, default):
@@ -298,6 +300,10 @@ def main():
                     log(f"tx {pending[0]} {'MINED OK' if ok else 'REVERTED'} gas {cost:.6f} ETH "
                         f"(${cost * pending[2]:.2f}); lost today ${spent_usd:.2f}")
                     pending = None
+                elif bn - pending[4] > PENDING_BLOCKS:
+                    # Flashbots drops a tx it could not land (e.g. it would revert); no receipt ever comes.
+                    log(f"tx {pending[0]} not mined after {PENDING_BLOCKS} blocks; treating as dropped")
+                    pending = None
 
             # simulate every job at this block (one batch)
             jobs = make_jobs(btc_eth)
@@ -359,36 +365,45 @@ def main():
                 log(f"daily loss cap hit (${spent_usd:.2f}), not sending")
                 continue
 
-            # minProfit the contract will enforce on-chain: the % rule plus gas, in the loan token.
-            need_eth = loan_eth * MIN_PROFIT_PCT / 100 + gas_eth
-            if q["token"] == "ETH":
-                minp = int(need_eth * 1e18)
-            elif q["token"] == "WBTC":
-                minp = int(need_eth / btc_eth * 1e8)
-            else:
+            sender = acct.address
+
+            def min_profit(gas_eth_now):
+                # minProfit the contract enforces on-chain: the % rule plus gas, in the loan token.
+                need_eth = loan_eth * MIN_PROFIT_PCT / 100 + gas_eth_now
+                if q["token"] == "ETH":
+                    return int(need_eth * 1e18)
+                if q["token"] == "WBTC":
+                    return int(need_eth / btc_eth * 1e8)
                 # split the requirement over the two legs in proportion to what each one returned
                 s_wbtc_eth = (q["have_wbtc"] - q["loan_wbtc"]) / 1e8 * btc_eth
                 s_weth_eth = (q["have_weth"] - q["loan_weth"]) / 1e18
                 tot = s_wbtc_eth + s_weth_eth
-                minp = (int(need_eth * s_wbtc_eth / tot / btc_eth * 1e8), int(need_eth * s_weth_eth / tot * 1e18))
+                return (int(need_eth * s_wbtc_eth / tot / btc_eth * 1e8), int(need_eth * s_weth_eth / tot * 1e18))
+
+            minp = min_profit(gas_eth)
             data = j.build_go(minp)
-            sender = acct.address
             try:
                 gas = int(rpc("eth_estimateGas", [{"from": sender, "to": j.contract, "data": data}, tag]), 16)
             except Exception as e:
                 log(f"estimateGas reverted, skipping: {e}")
                 continue
-            if gas * gas_price / 1e18 > gas_eth * 1.5:
-                log(f"real gas {gas} far above guess; skipping this block")
+            gas_limit = int(gas * 1.2)
+            # Redo the profit check and minProfit with the real gas, not the guess.
+            real_gas_eth = gas_limit * gas_price / 1e18
+            real_net = net_eth + gas_eth - real_gas_eth
+            if 100 * real_net / loan_eth < MIN_PROFIT_PCT:
+                log(f"with real gas {gas_limit} net is {real_net:+.6f} ETH, below {MIN_PROFIT_PCT}%; skipping")
                 continue
+            minp = min_profit(real_gas_eth)
+            data = j.build_go(minp)
             nonce = int(rpc("eth_getTransactionCount", [sender, "pending"]), 16)
             tx = {"chainId": chain_id, "nonce": nonce, "to": j.contract, "data": data, "value": 0,
-                  "gas": int(gas * 1.2), "maxFeePerGas": base_fee * 2 + PRIORITY_WEI,
+                  "gas": gas_limit, "maxFeePerGas": base_fee * 2 + PRIORITY_WEI,
                   "maxPriorityFeePerGas": PRIORITY_WEI, "type": 2}
             signed = acct.sign_transaction(tx)
             raw = "0x" + bytes(signed.raw_transaction).hex()
             h = rpc("eth_sendRawTransaction", [raw], url=SEND_RPC_URL)
-            pending = (h, gas_price, usd, j.pair)
+            pending = (h, gas_price, usd, j.pair, bn)
             log(f"SENT {h}  go() on {j.contract}  minProfit {minp}")
         except KeyboardInterrupt:
             raise
