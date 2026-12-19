@@ -188,6 +188,8 @@ contract MultiTokenArb {
         assembly {
             mstore(tokens, n)
         }
+        // Wrap ETH already in the contract first, so it is not counted as profit later.
+        if (address(this).balance > 0) IWETH(WETH).deposit{value: address(this).balance}();
         uint256[] memory start = new uint256[](n);
         for (uint256 i; i < n; ++i) start[i] = IERC20(tokens[i]).balanceOf(address(this));
 

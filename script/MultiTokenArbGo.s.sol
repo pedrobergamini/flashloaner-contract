@@ -36,7 +36,8 @@ import "../src/live/MultiTokenArb.sol";
 ///   Uni V4   WBTC/cbBTC  pool id 0xbf8fc52a30d6500e86c681f082d3524e35fb4ceb21ded8c13c6ce3968690adc6
 ///   Uni V4   ETH/WBTC    pool id 0x599326d9cd5e1ea0893305c87d5ec3199e7f05e94d72159f35dea381479a615e
 ///
-/// Env: ROUTE_FILE, PROFIT_TOKEN (required), MIN_PROFIT (default 0), MTA_CONTRACT (reuse deployed copy).
+/// Env: ROUTE_FILE, PROFIT_TOKEN (required), MIN_PROFIT (required: must cover gas, in profit-token units),
+///      MTA_CONTRACT (reuse deployed copy).
 /// Dry run (sends nothing):  forge script script/MultiTokenArbGo.s.sol --rpc-url $RPC_URL
 /// Live (only after you approve): add --broadcast --private-key <key from your .env>
 contract MultiTokenArbGo is Script {
@@ -45,7 +46,9 @@ contract MultiTokenArbGo is Script {
         MultiTokenArb.Loan[] memory loans = _loans(json);
         MultiTokenArb.Step[] memory steps = _steps(json);
         address profitToken = vm.envAddress("PROFIT_TOKEN");
-        uint256 minProfit = vm.envOr("MIN_PROFIT", uint256(0));
+        // Required: profit (in PROFIT_TOKEN units) that must be left after repaying, set high enough
+        // to cover gas for deploy + go(). The quote does not include gas.
+        uint256 minProfit = vm.envUint("MIN_PROFIT");
         address existing = vm.envOr("MTA_CONTRACT", address(0));
 
         // 1. Dry run on a local copy (never broadcast).
