@@ -107,19 +107,21 @@ contract WstethEkuboUniArb {
         (bool ekuboFirst, uint256 minProfit, bool quoteOnly) = abi.decode(data, (bool, uint256, bool));
         // Funds already sitting in the contract do not count toward this trade's result.
         uint256 pre = IWETH(WETH).balanceOf(address(this)) + address(this).balance - borrowed;
+        // Same for wstETH: only the wstETH this trade buys gets sold.
+        uint256 wstPre = IERC20(WSTETH).balanceOf(address(this));
 
         if (ekuboFirst) {
             // 2. WETH -> ETH -> wstETH on Ekubo.
             IWETH(WETH).withdraw(borrowed);
             _ekubo(true, borrowed);
             // 3. wstETH -> WETH on Uni V3 (token0 -> token1).
-            uint256 wst = IERC20(WSTETH).balanceOf(address(this));
+            uint256 wst = IERC20(WSTETH).balanceOf(address(this)) - wstPre;
             IUniV3Pool(UNI_POOL).swap(address(this), true, int256(wst), UNI_MIN_SQRT + 1, "");
         } else {
             // 2. WETH -> wstETH on Uni V3 (token1 -> token0).
             IUniV3Pool(UNI_POOL).swap(address(this), false, int256(borrowed), UNI_MAX_SQRT - 1, "");
             // 3. wstETH -> ETH on Ekubo.
-            _ekubo(false, IERC20(WSTETH).balanceOf(address(this)));
+            _ekubo(false, IERC20(WSTETH).balanceOf(address(this)) - wstPre);
         }
 
         // 4. All ETH back to WETH, check profit, let Morpho pull the loan back.
