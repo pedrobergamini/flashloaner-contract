@@ -11,6 +11,10 @@ round trip returns at the current block, both directions, several loan sizes:
   WBTC/cbBTC WbtcCbbtcArb         Fluid 0x3c0441b42195f4ad6aa9a0978e06096ea616cda7
                                   vs Uniswap V4 WBTC/cbBTC fee 0.005% tick spacing 1, no hooks
   WBTC/WETH  WbtcWethTwoPoolArb   the two pools baked into YOUR deployed copy (POOL_A buy, POOL_B sell)
+  wstETH     WstethEkuboUniArb    Ekubo V3 ETH/wstETH pool id
+                                  0xb89fdd4fd0d3c76a4fd33d668df345c590e66a33a38d33d1a5fce19b441f31a1
+                                  vs Uniswap V3 wstETH/WETH 0.05% 0xd340b57aacdd10f96fc1cf10e15921936f41e29c
+                                  (quote(), both directions; back-run only, never front-runs anyone)
 
 The two WBTC contracts have no quote(), so the bot eth_calls go() with an impossible minProfit; the
 contract then always reverts NotEnough(...) carrying exactly what the trade would bring back.
@@ -26,6 +30,7 @@ Run (dry run is the default, it never sends anything):
   export WEETH_CONTRACT=0x...                 # each pair is skipped if its contract is not set
   export CBBTC_CONTRACT=0x...
   export WBTCWETH_CONTRACT=0x...
+  export WSTETH_CONTRACT=0x...
   python3 scripts/morpho_watcher.py
 
 Live:
@@ -42,6 +47,7 @@ Optional env:
   WEETH_SIZES_ETH     default 1,5,10,25,50
   CBBTC_SIZES_BTC     default 0.05,0.25,1,3
   WBTCWETH_SIZES_BTC  default 0.05,0.25,0.45,1   (WETH leg = same value at the Uni V3 0.05% price)
+  WSTETH_SIZES_ETH    default 1,5,10,25,50
   POLL_SECONDS        default 1
   PENDING_BLOCKS      default 25 (a sent tx with no receipt after this many blocks counts as dropped)
 """
@@ -71,11 +77,13 @@ def _floats(name, default):
 WEETH_SIZES = _floats("WEETH_SIZES_ETH", "1,5,10,25,50")
 CBBTC_SIZES = _floats("CBBTC_SIZES_BTC", "0.05,0.25,1,3")
 WBTCWETH_SIZES = _floats("WBTCWETH_SIZES_BTC", "0.05,0.25,0.45,1")
+WSTETH_SIZES = _floats("WSTETH_SIZES_ETH", "1,5,10,25,50")
 
 CONTRACTS = {
     "weETH": os.environ.get("WEETH_CONTRACT"),
     "WBTC/cbBTC": os.environ.get("CBBTC_CONTRACT"),
     "WBTC/WETH": os.environ.get("WBTCWETH_CONTRACT"),
+    "wstETH": os.environ.get("WSTETH_CONTRACT"),
 }
 
 # Price pools used only to turn WBTC profit and gas into ETH / USD (read the same block).
@@ -83,7 +91,7 @@ UNI_V3_WBTC_WETH_005 = "0x4585fe77225b41b697c938b018e2ac67ac5a20c0"  # token0 WB
 UNI_V3_USDC_WETH_005 = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"  # token0 USDC(6)  token1 WETH(18)
 
 # Gas used per go() before a real estimate is available (replaced by eth_estimateGas before sending).
-GAS_GUESS = {"weETH": 330_000, "WBTC/cbBTC": 300_000, "WBTC/WETH": 380_000}
+GAS_GUESS = {"weETH": 330_000, "WBTC/cbBTC": 300_000, "WBTC/WETH": 380_000, "wstETH": 330_000}
 
 HUGE = 1 << 254  # impossible minProfit: forces the contract to revert with its numbers
 
@@ -204,6 +212,18 @@ def make_jobs(wbtc_eth_price):
                 jobs.append(Job("weETH", f"{label} {eth:g} ETH", c,
                                 "0x" + S_QUOTE_FN + w(amt) + w(int(fluid_first)), dec,
                                 lambda minp, amt=amt, ff=fluid_first: "0x" + S_GO3 + w(amt) + w(int(ff)) + w(minp)))
+    c = CONTRACTS["wstETH"]
+    if c:
+        for eth in WSTETH_SIZES:
+            amt = int(eth * 1e18)
+            for ekubo_first, label in ((True, "buy Ekubo / sell UniV3 0.05%"), (False, "buy UniV3 0.05% / sell Ekubo")):
+                def dec(d, amt=amt):
+                    if d and d.startswith("0x" + E_QUOTE):
+                        b, back = words(d[10:])[:2]
+                        return {"loan": b, "back": back, "token": "ETH"}
+                jobs.append(Job("wstETH", f"{label} {eth:g} ETH", c,
+                                "0x" + S_QUOTE_FN + w(amt) + w(int(ekubo_first)), dec,
+                                lambda minp, amt=amt, ef=ekubo_first: "0x" + S_GO3 + w(amt) + w(int(ef)) + w(minp)))
     c = CONTRACTS["WBTC/cbBTC"]
     if c:
         for btc in CBBTC_SIZES:
@@ -242,7 +262,7 @@ def main():
         owners[pair] = "0x" + rpc("eth_call", [{"to": c, "data": "0x" + S_OWNER}, "latest"])[-40:]
         log(f"{pair}: contract {c}  owner {owners[pair]}")
     if not owners:
-        sys.exit("Set at least one of WEETH_CONTRACT, CBBTC_CONTRACT, WBTCWETH_CONTRACT.")
+        sys.exit("Set at least one of WEETH_CONTRACT, CBBTC_CONTRACT, WBTCWETH_CONTRACT, WSTETH_CONTRACT.")
 
     acct = None
     if AUTO_EXECUTE:
