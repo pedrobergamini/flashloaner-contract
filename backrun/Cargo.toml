@@ -1,0 +1,15 @@
+[package]
+name = "backrun"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alloy = { version = "2", features = ["signer-local", "consensus", "eips", "network", "rlp"] }
+anyhow = "1"
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rpassword = "7"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
