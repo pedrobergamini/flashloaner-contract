@@ -1,0 +1,17 @@
+# From the repo root:  docker compose -f deploy/base-watch/docker-compose.yml up -d --build
+services:
+  base-watch:
+    build:
+      context: ../..
+      dockerfile: deploy/base-watch/Dockerfile
+    env_file: ../../scanner/base/watch.env
+    environment:
+      LOG_DIR: /data
+    volumes:
+      - base-watch-logs:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+volumes:
+  base-watch-logs:

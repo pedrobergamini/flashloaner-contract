@@ -47,6 +47,22 @@ Foundry scripts live under `script/`:
 - `QuoteRepayment.s.sol` queries live pair reserves and reports how much of the opposite token is
   needed to repay a flash swap for a given borrowed amount.
 
+- `ScanPools.s.sol` reads the live price of one token pair in every Uniswap V3 fee tier
+  (100, 200, 300, 400, 500, 3000 and 10000 pips; tiers with no pool are skipped) and in every
+  Uniswap V2-style pool (Uniswap V2 and SushiSwap by default). It prints each pool's mid price,
+  its liquidity, and the widest gap between two pools before and after both pools' fees.
+  It only reads chain state, so run it without `--broadcast`:
+
+  ```bash
+  BASE_TOKEN=0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2 \
+  QUOTE_TOKEN=0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 \
+  forge script script/ScanPools.s.sol --rpc-url $RPC_URL
+  ```
+
+  Override `V3_FACTORY`, `V2_FACTORIES` or `V3_FEE_TIERS` (comma separated) for other chains or
+  DEXs. A positive "net of fees" figure is before gas and price impact, so it is not a profit
+  by itself.
+
 Run a script in dry-run mode:
 
 ```bash
@@ -58,6 +74,13 @@ Or broadcast to a configured RPC:
 ```bash
 forge script script/DeployFlashLoaner.s.sol --rpc-url $RPC_URL --private-key $PRIVATE_KEY --broadcast
 ```
+
+## Base pool scanner
+
+`scanner/base/base_scan.py` scans every pool of WETH/USDC and six other liquid pairs on Base across
+Uniswap V3, Aerodrome (classic and Slipstream), SushiSwap V3/V2, PancakeSwap V3 and BaseSwap V3/V2
+in one read-only `eth_call`, flags thin pools and reports the widest gap net of fees, Base gas and
+price impact. See [scanner/base/README.md](scanner/base/README.md).
 
 ## Tests
 

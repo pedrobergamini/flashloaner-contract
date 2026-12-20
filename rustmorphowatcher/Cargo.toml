@@ -1,0 +1,20 @@
+# rustmorphowatcher crate. Two programs:
+#   rustmorphowatcher  - WATCH ONLY: Morpho (Base) loans near liquidation, Telegram warnings. Never sends.
+#   arbrun             - Ethereum arb bot: back-run (mempool) + every-block check of every pair, both ways.
+#                        DRY RUN by default; sends only with AUTO_EXECUTE=true and a key typed at start.
+[package]
+name = "rustmorphowatcher"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+ureq = { version = "2.9", features = ["json"] }
+serde_json = "1"
+k256 = { version = "0.13", features = ["ecdsa"] }
+tiny-keccak = { version = "2", features = ["keccak"] }
+hex = "0.4"
+tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+getrandom = "0.2"
+
+[profile.release]
+opt-level = 3
